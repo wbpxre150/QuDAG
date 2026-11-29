@@ -760,6 +760,7 @@ mod dark_resolver_tests {
             Some("dark.test".to_string()),
             3600,
             owner,
+            vec![],
         )
         .unwrap();
 
@@ -788,6 +789,7 @@ mod dark_resolver_tests {
             None,
             3600,
             PeerId::random(),
+            vec![],
             &mut rng,
         );
         assert!(registered.is_ok());
@@ -814,6 +816,7 @@ mod dark_resolver_tests {
                 None,
                 0,
                 PeerId::random(),
+                vec![],
                 &mut rng,
             )
             .unwrap();

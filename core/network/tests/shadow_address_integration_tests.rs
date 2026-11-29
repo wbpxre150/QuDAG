@@ -35,6 +35,7 @@ async fn test_shadow_address_with_dark_resolver() {
             None,
             3600,
             PeerId::random(),
+            vec![],
             &mut rand::thread_rng(),
         )
         .unwrap();

@@ -788,6 +788,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     alias,
                     ttl,
                     owner_id,
+                    vec![],
                     &mut rng,
                 ) {
                     Ok(dark_address) => {

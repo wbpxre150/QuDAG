@@ -12,7 +12,7 @@ use libp2p::{
     },
     identify::{self},
     identity::{self, Keypair},
-    kad::{self, store::MemoryStore, QueryResult},
+    kad::{self, QueryResult},
     mdns::{self},
     noise,
     ping::{self},
@@ -112,6 +112,7 @@ use std::{
 use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, info, warn};
 
+use crate::dht_validation::{ValidationConfig, ValidatingRecordStore};
 use crate::routing::Router;
 // Optimization features disabled for initial release
 // use crate::optimized::message_chunking::{MessageChunker, ChunkerConfig, ChunkedMessage};
@@ -142,6 +143,12 @@ pub struct NetworkConfig {
     pub gossipsub_config: Option<GossipsubConfig>,
     /// Kademlia replication factor
     pub kad_replication_factor: usize,
+    /// Enable DHT validation (store-level record integrity and ownership)
+    pub enable_dht_validation: bool,
+    /// Strict DHT validation: reject records that fail validation (vs. warn and accept)
+    pub strict_dht_validation: bool,
+    /// Maximum DHT record size in bytes
+    pub max_dht_record_size: usize,
 }
 
 impl Default for NetworkConfig {
@@ -164,6 +171,9 @@ impl Default for NetworkConfig {
             enable_websocket: true,
             gossipsub_config: None,
             kad_replication_factor: 20,
+            enable_dht_validation: true,
+            strict_dht_validation: true,
+            max_dht_record_size: 10_000,
         }
     }
 }
@@ -186,7 +196,7 @@ pub struct QuDagResponse {
 #[behaviour(out_event = "NetworkBehaviourEvent")]
 pub struct NetworkBehaviourImpl {
     /// Kademlia DHT for peer discovery and content routing
-    pub kademlia: kad::Behaviour<MemoryStore>,
+    pub kademlia: kad::Behaviour<ValidatingRecordStore>,
     /// Gossipsub for pub/sub messaging
     pub gossipsub: gossipsub::Behaviour,
     /// MDNS for local peer discovery
@@ -444,13 +454,21 @@ impl P2PNode {
         let transport = build_transport(&local_key, &config)?;
 
         // Set up Kademlia DHT
-        let store = MemoryStore::new(local_peer_id);
+        let validation_config = ValidationConfig {
+            enabled: config.enable_dht_validation,
+            max_record_size: config.max_dht_record_size,
+            strict_mode: config.strict_dht_validation,
+            ..Default::default()
+        };
+        let store = ValidatingRecordStore::with_config(local_peer_id, validation_config);
         let mut kad_config = kad::Config::default();
         kad_config.set_replication_factor(
             std::num::NonZeroUsize::new(config.kad_replication_factor)
                 .expect("Replication factor must be > 0"),
         );
-        let kademlia = kad::Behaviour::with_config(local_peer_id, store, kad_config);
+        kad_config.set_record_filtering(kad::StoreInserts::FilterBoth);
+        let mut kademlia = kad::Behaviour::with_config(local_peer_id, store, kad_config);
+        kademlia.set_mode(Some(kad::Mode::Server));
 
         // Set up Gossipsub
         let gossipsub_config = config.gossipsub_config.clone().unwrap_or_else(|| {

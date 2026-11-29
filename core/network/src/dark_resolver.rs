@@ -11,6 +11,7 @@ use thiserror::Error;
 use qudag_crypto::ml_dsa::{MlDsaError, MlDsaKeyPair, MlDsaPublicKey};
 use qudag_crypto::ml_kem::MlKem768;
 
+use crate::dht_validation::{DARK_DOMAIN_RECORD_PREFIX, PEER_ID_INDEX_RECORD_PREFIX};
 use crate::types::NetworkAddress;
 use crate::types::PeerId;
 
@@ -58,6 +59,8 @@ pub struct DarkDomainRecord {
     pub expires_at: u64,
     /// Owner's PeerId
     pub owner_id: PeerId,
+    /// Full LibP2P PeerId for network routing (multihash format)
+    pub libp2p_peer_id: Vec<u8>,
     /// Record signature using ML-DSA
     pub signature: Vec<u8>,
     /// Additional metadata
@@ -95,6 +98,7 @@ impl DarkDomainRecord {
         alias: Option<String>,
         ttl: u32,
         owner_id: PeerId,
+        libp2p_peer_id: Vec<u8>,
     ) -> Result<Self, DarkResolverError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -110,6 +114,7 @@ impl DarkDomainRecord {
             registered_at: now,
             expires_at: now + ttl as u64,
             owner_id,
+            libp2p_peer_id,
             signature: vec![],
             metadata: HashMap::new(),
         };
@@ -120,7 +125,7 @@ impl DarkDomainRecord {
     }
 
     /// Sign the record with ML-DSA
-    fn sign(&mut self, keypair: &MlDsaKeyPair) -> Result<(), DarkResolverError> {
+    pub fn sign(&mut self, keypair: &MlDsaKeyPair) -> Result<(), DarkResolverError> {
         let mut rng = rand::thread_rng();
         let message = self.to_signable_bytes()?;
         self.signature = keypair
@@ -161,6 +166,7 @@ impl DarkDomainRecord {
             &bincode::serialize(&self.owner_id)
                 .map_err(|e| DarkResolverError::CryptoError(e.to_string()))?,
         );
+        hasher.update(&self.libp2p_peer_id);
         Ok(hasher.finalize().as_bytes().to_vec())
     }
 
@@ -171,6 +177,151 @@ impl DarkDomainRecord {
             .unwrap()
             .as_secs();
         now > self.expires_at
+    }
+}
+
+/// PeerId index record for enforcing one domain per PeerId
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerIdIndexRecord {
+    /// The PeerId that owns this domain
+    pub peer_id: PeerId,
+    /// The registered domain name
+    pub domain: String,
+    /// Signing public key that registered this (for verification)
+    pub signing_public_key: Vec<u8>,
+    /// Registration timestamp
+    pub registered_at: u64,
+    /// Record signature (signed by the same keypair as DarkDomainRecord)
+    pub signature: Vec<u8>,
+    /// Record version for future compatibility
+    pub version: u8,
+}
+
+impl PeerIdIndexRecord {
+    /// Create and sign a new PeerIdIndexRecord
+    pub fn new(
+        peer_id: PeerId,
+        domain: String,
+        signing_keypair: &MlDsaKeyPair,
+    ) -> Result<Self, DarkResolverError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let mut record = Self {
+            peer_id,
+            domain,
+            signing_public_key: signing_keypair.public_key().to_vec(),
+            registered_at: now,
+            signature: vec![],
+            version: 1,
+        };
+
+        record.sign(signing_keypair)?;
+        Ok(record)
+    }
+
+    /// Sign the record with ML-DSA
+    fn sign(&mut self, keypair: &MlDsaKeyPair) -> Result<(), DarkResolverError> {
+        let mut rng = rand::thread_rng();
+        let message = self.to_signable_bytes()?;
+        self.signature = keypair
+            .sign(&message, &mut rng)
+            .map_err(DarkResolverError::MlDsaError)?;
+        Ok(())
+    }
+
+    /// Convert to signable bytes (excludes signature field)
+    pub fn to_signable_bytes(&self) -> Result<Vec<u8>, DarkResolverError> {
+        let mut hasher = Hasher::new();
+        hasher.update(
+            &bincode::serialize(&self.peer_id)
+                .map_err(|e| DarkResolverError::CryptoError(e.to_string()))?,
+        );
+        hasher.update(self.domain.as_bytes());
+        hasher.update(&self.signing_public_key);
+        hasher.update(&self.registered_at.to_le_bytes());
+        hasher.update(&[self.version]);
+        Ok(hasher.finalize().as_bytes().to_vec())
+    }
+
+    /// Verify the record signature
+    pub fn verify_signature(&self) -> Result<(), DarkResolverError> {
+        let public_key = MlDsaPublicKey::from_bytes(&self.signing_public_key)
+            .map_err(DarkResolverError::MlDsaError)?;
+        let message = self.to_signable_bytes()?;
+        public_key
+            .verify(&message, &self.signature)
+            .map_err(DarkResolverError::MlDsaError)?;
+        Ok(())
+    }
+}
+
+/// Removal tombstone for a `.dark` domain record.
+///
+/// Plain `RecordStore::remove` has no credential channel, so removal is
+/// expressed as a signed tombstone record stored under the same DHT key with
+/// the tombstone type prefix (`0x03`). The store accepts a tombstone only when
+/// the tombstone's key matches the existing record's key and its
+/// `signing_public_key` equals the existing record owner's key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DarkDomainRemovalRecord {
+    /// The DHT key of the domain record being removed
+    pub domain_key: [u8; 32],
+    /// Signing public key that authorized the removal
+    pub signing_public_key: Vec<u8>,
+    /// Removal timestamp
+    pub timestamp: u64,
+    /// ML-DSA signature over BLAKE3 of the fields
+    pub signature: Vec<u8>,
+}
+
+impl DarkDomainRemovalRecord {
+    /// Create and sign a new removal tombstone
+    pub fn new(
+        domain_key: [u8; 32],
+        signing_keypair: &MlDsaKeyPair,
+        timestamp: u64,
+    ) -> Result<Self, DarkResolverError> {
+        let mut record = Self {
+            domain_key,
+            signing_public_key: signing_keypair.public_key().to_vec(),
+            timestamp,
+            signature: vec![],
+        };
+        record.sign(signing_keypair)?;
+        Ok(record)
+    }
+
+    /// Sign the record with ML-DSA
+    fn sign(&mut self, keypair: &MlDsaKeyPair) -> Result<(), DarkResolverError> {
+        let mut rng = rand::thread_rng();
+        let message = self.to_signable_bytes()?;
+        self.signature = keypair
+            .sign(&message, &mut rng)
+            .map_err(DarkResolverError::MlDsaError)?;
+        Ok(())
+    }
+
+    /// Convert to signable bytes (BLAKE3 over the fields, excludes signature)
+    pub fn to_signable_bytes(&self) -> Result<Vec<u8>, DarkResolverError> {
+        let mut hasher = Hasher::new();
+        hasher.update(&self.domain_key);
+        hasher.update(&self.signing_public_key);
+        hasher.update(&self.timestamp.to_le_bytes());
+        Ok(hasher.finalize().as_bytes().to_vec())
+    }
+
+    /// Verify the record signature
+    pub fn verify_signature(&self) -> Result<(), DarkResolverError> {
+        let public_key = MlDsaPublicKey::from_bytes(&self.signing_public_key)
+            .map_err(DarkResolverError::MlDsaError)?;
+        let message = self.to_signable_bytes()?;
+        public_key
+            .verify(&message, &self.signature)
+            .map_err(DarkResolverError::MlDsaError)?;
+        Ok(())
     }
 }
 
@@ -263,6 +414,7 @@ impl DarkResolver {
     }
 
     /// Register a new .dark domain with quantum-resistant signatures
+    #[allow(clippy::too_many_arguments)]
     pub fn register_domain<R: CryptoRng + RngCore>(
         &self,
         custom_name: Option<&str>,
@@ -270,6 +422,7 @@ impl DarkResolver {
         alias: Option<String>,
         ttl: u32,
         owner_id: PeerId,
+        libp2p_peer_id: Vec<u8>,
         rng: &mut R,
     ) -> Result<DarkAddress, DarkResolverError> {
         // Generate ML-DSA keypair for signing
@@ -295,6 +448,7 @@ impl DarkResolver {
             alias,
             ttl,
             owner_id,
+            libp2p_peer_id,
         )?;
 
         // Store locally
@@ -323,19 +477,50 @@ impl DarkResolver {
         // Store in DHT if available
         if let Some(dht) = &self.dht_client {
             let key = Self::domain_to_dht_key(&dark_address.domain);
-            let value = bincode::serialize(&record)
-                .map_err(|e| DarkResolverError::DhtError(e.to_string()))?;
+            let mut value = vec![DARK_DOMAIN_RECORD_PREFIX];
+            value.extend_from_slice(
+                &bincode::serialize(&record)
+                    .map_err(|e| DarkResolverError::DhtError(e.to_string()))?,
+            );
             dht.put(&key, &value)?;
+
+            // Write the PeerId index record (one domain per PeerId)
+            let index_record = PeerIdIndexRecord::new(
+                owner_id,
+                dark_address.domain.clone(),
+                &signing_keypair,
+            )?;
+            let index_key = Self::peer_id_to_dht_key(&owner_id);
+            let mut index_value = vec![PEER_ID_INDEX_RECORD_PREFIX];
+            index_value.extend_from_slice(
+                &bincode::serialize(&index_record)
+                    .map_err(|e| DarkResolverError::DhtError(e.to_string()))?,
+            );
+            dht.put(&index_key, &index_value)?;
         }
 
         Ok(dark_address)
     }
 
     /// Convert domain to DHT key
-    fn domain_to_dht_key(domain: &str) -> Vec<u8> {
+    pub fn domain_to_dht_key(domain: &str) -> Vec<u8> {
         let mut hasher = Hasher::new();
         hasher.update(b"dark_domain:");
         hasher.update(domain.as_bytes());
+        hasher.finalize().as_bytes().to_vec()
+    }
+
+    /// Convert a PeerId to its PeerIdIndexRecord DHT key.
+    ///
+    /// This is the single derivation of the index key shared by the validator
+    /// and the resolver.
+    pub fn peer_id_to_dht_key(peer_id: &PeerId) -> Vec<u8> {
+        let mut hasher = Hasher::new();
+        hasher.update(b"dark_peer_index:");
+        hasher.update(
+            &bincode::serialize(peer_id)
+                .unwrap_or_else(|_| peer_id.as_bytes().to_vec()),
+        );
         hasher.finalize().as_bytes().to_vec()
     }
 
@@ -368,7 +553,12 @@ impl DarkResolver {
         if let Some(dht) = &self.dht_client {
             let key = Self::domain_to_dht_key(domain);
             if let Some(value) = dht.get(&key)? {
-                let record: DarkDomainRecord = bincode::deserialize(&value)
+                // Strip the type-prefix byte before deserialization
+                let payload = match value.first() {
+                    Some(&DARK_DOMAIN_RECORD_PREFIX) => &value[1..],
+                    _ => value.as_slice(),
+                };
+                let record: DarkDomainRecord = bincode::deserialize(payload)
                     .map_err(|e| DarkResolverError::DhtError(e.to_string()))?;
 
                 // Verify and cache
@@ -474,8 +664,11 @@ impl DarkResolver {
         // Update DHT
         if let Some(dht) = &self.dht_client {
             let key = Self::domain_to_dht_key(domain);
-            let value = bincode::serialize(&record)
-                .map_err(|e| DarkResolverError::DhtError(e.to_string()))?;
+            let mut value = vec![DARK_DOMAIN_RECORD_PREFIX];
+            value.extend_from_slice(
+                &bincode::serialize(&record)
+                    .map_err(|e| DarkResolverError::DhtError(e.to_string()))?,
+            );
             dht.put(&key, &value)?;
         }
 
@@ -657,6 +850,7 @@ mod tests {
                 Some("Test Node".to_string()),
                 3600, // 1 hour TTL
                 owner_id,
+                vec![],
                 &mut rng,
             )
             .unwrap();
@@ -681,6 +875,7 @@ mod tests {
             None,
             3600,
             PeerId::random(),
+            vec![],
             &mut rng,
         );
         assert!(matches!(result, Err(DarkResolverError::DomainExists)));
@@ -732,6 +927,7 @@ mod tests {
             registered_at: 1000,
             expires_at: 1060, // Already expired
             owner_id,
+            libp2p_peer_id: vec![],
             signature: vec![],
             metadata: HashMap::new(),
         };
@@ -773,6 +969,7 @@ mod tests {
             None,
             3600,
             owner_id,
+            vec![],
         )
         .unwrap();
 

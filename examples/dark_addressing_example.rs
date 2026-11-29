@@ -75,6 +75,7 @@ fn main() -> Result<()> {
         Some("Alice's Primary Node".to_string()),
         3600, // 1 hour TTL
         owner_id.clone(),
+        vec![],
         &mut rng,
     )?;
     
@@ -106,6 +107,7 @@ fn main() -> Result<()> {
         Some("Bob's Node".to_string()),
         7200, // 2 hour TTL
         bob_id,
+        vec![],
         &mut rng,
     )?;
     
@@ -148,6 +150,7 @@ fn main() -> Result<()> {
         None,
         3600,
         PeerId::random(),
+        vec![],
         &mut rng,
     );
     
@@ -178,6 +181,7 @@ fn main() -> Result<()> {
         None,
         1, // 1 second TTL (for demo only)
         PeerId::random(),
+        vec![],
         &mut rng,
     )?;
     

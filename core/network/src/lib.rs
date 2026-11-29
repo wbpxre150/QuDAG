@@ -9,6 +9,7 @@ pub mod circuit_breaker;
 pub mod connection;
 pub mod connection_pool;
 pub mod dark_resolver;
+pub mod dht_validation;
 pub mod discovery;
 pub mod dns;
 pub mod kademlia;
@@ -29,6 +30,10 @@ pub mod transport;
 pub mod types;
 
 pub use dark_resolver::{DarkDomainRecord, DarkResolver, DarkResolverError};
+pub use dht_validation::{
+    ValidationConfig, ValidationError, ValidationMetrics, ValidationResult,
+    ValidatingRecordStore,
+};
 pub use discovery::{
     DiscoveredPeer, DiscoveryConfig, DiscoveryEvent, DiscoveryMethod, DiscoveryStats,
     KademliaPeerDiscovery,

@@ -1,0 +1,239 @@
+//! Validating record store enforcing record integrity and exclusive `.dark` ownership.
+
+use std::borrow::Cow;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use libp2p::kad::{
+    store::{Error as StoreError, MemoryStore, RecordStore},
+    ProviderRecord, Record, RecordKey,
+};
+use libp2p::PeerId as LibP2PPeerId;
+use tracing::warn;
+
+use super::record_validator::{RecordType, RecordValidator};
+use super::validation_error::ValidationError;
+use super::validation_metrics::ValidationMetrics;
+use super::TOMBSTONE_RECORD_PREFIX;
+
+/// A `RecordStore` that validates `.dark` records before storing them.
+///
+/// Validation happens synchronously inside `put` and blocks the kad behaviour
+/// event loop for the duration of the check. All non-`.dark` records are
+/// accepted (unless `reject_unknown_types` is set).
+pub struct ValidatingRecordStore {
+    /// Inner store for actual storage
+    inner: Mutex<MemoryStore>,
+
+    /// Record validator
+    validator: RecordValidator,
+
+    /// Validation metrics
+    metrics: Arc<ValidationMetrics>,
+
+    /// Configuration
+    config: ValidationConfig,
+}
+
+/// Configuration for validation behavior
+#[derive(Debug, Clone)]
+pub struct ValidationConfig {
+    /// Enable validation (can be disabled for testing)
+    pub enabled: bool,
+
+    /// Validate dark address records specifically
+    pub validate_dark_addresses: bool,
+
+    /// Reject unknown record types
+    pub reject_unknown_types: bool,
+
+    /// Maximum record size in bytes
+    pub max_record_size: usize,
+
+    /// Strict mode: reject all validation errors (vs. warn and accept)
+    pub strict_mode: bool,
+}
+
+impl Default for ValidationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            validate_dark_addresses: true,
+            reject_unknown_types: false,
+            max_record_size: 10_000,
+            strict_mode: true,
+        }
+    }
+}
+
+/// Map validation errors onto `kad::store::Error` (lossy, as accepted by the reference).
+fn map_validation_error(e: &ValidationError) -> StoreError {
+    match e {
+        ValidationError::RecordTooLarge { .. } => StoreError::ValueTooLarge,
+        _ => StoreError::MaxRecords,
+    }
+}
+
+impl ValidatingRecordStore {
+    /// Create a new validating record store
+    pub fn new(peer_id: LibP2PPeerId) -> Self {
+        Self::with_config(peer_id, ValidationConfig::default())
+    }
+
+    /// Create with custom configuration
+    pub fn with_config(peer_id: LibP2PPeerId, config: ValidationConfig) -> Self {
+        let metrics = Arc::new(ValidationMetrics::default());
+        Self {
+            inner: Mutex::new(MemoryStore::new(peer_id)),
+            validator: RecordValidator::new(metrics.clone()),
+            metrics,
+            config,
+        }
+    }
+
+    /// Get metrics reference
+    pub fn metrics(&self) -> Arc<ValidationMetrics> {
+        self.metrics.clone()
+    }
+
+    /// Get current configuration
+    pub fn config(&self) -> &ValidationConfig {
+        &self.config
+    }
+
+    /// Check if validation is enabled
+    pub fn is_validation_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    /// Validate a record before storing
+    fn validate_record(&self, record: &Record) -> Result<(), ValidationError> {
+        // (a) size cap
+        if record.value.len() > self.config.max_record_size {
+            return Err(ValidationError::RecordTooLarge {
+                size: record.value.len(),
+                max_size: self.config.max_record_size,
+            });
+        }
+
+        // (b) type identification
+        match self.validator.identify(&record.value) {
+            RecordType::Other => {
+                self.metrics.other_records.fetch_add(1, Ordering::Relaxed);
+                if self.config.reject_unknown_types {
+                    Err(ValidationError::UnsupportedRecordType)
+                } else {
+                    Ok(())
+                }
+            }
+            RecordType::DarkDomain => {
+                self.metrics.dark_domain_records.fetch_add(1, Ordering::Relaxed);
+                if !self.config.validate_dark_addresses {
+                    return Ok(());
+                }
+                let inner = self.inner.lock().unwrap();
+                self.validator.validate(record, &inner)
+            }
+            RecordType::PeerIdIndex => {
+                self.metrics.peer_id_index_records.fetch_add(1, Ordering::Relaxed);
+                if !self.config.validate_dark_addresses {
+                    return Ok(());
+                }
+                let inner = self.inner.lock().unwrap();
+                self.validator.validate(record, &inner)
+            }
+            RecordType::RemovalTombstone => {
+                self.metrics.tombstone_records.fetch_add(1, Ordering::Relaxed);
+                if !self.config.validate_dark_addresses {
+                    return Ok(());
+                }
+                let inner = self.inner.lock().unwrap();
+                self.validator.validate(record, &inner)
+            }
+        }
+    }
+}
+
+impl RecordStore for ValidatingRecordStore {
+    type RecordsIter<'a> = std::vec::IntoIter<Cow<'a, Record>>;
+    type ProvidedIter<'a> = std::vec::IntoIter<Cow<'a, ProviderRecord>>;
+
+    fn put(&mut self, record: Record) -> Result<(), StoreError> {
+        // Skip validation if disabled
+        if !self.config.enabled {
+            return self.inner.lock().unwrap().put(record);
+        }
+
+        // Validate record
+        let start = Instant::now();
+        self.metrics.record_validation();
+        let result = self.validate_record(&record);
+        let elapsed = start.elapsed().as_micros() as u64;
+        self.metrics.record_validation_time(elapsed);
+
+        match result {
+            Ok(()) => {
+                self.metrics.record_success();
+                self.inner.lock().unwrap().put(record)
+            }
+            Err(e) => {
+                self.metrics.record_failure(e.category());
+                if self.config.strict_mode {
+                    warn!("Rejecting DHT record due to validation failure: {}", e);
+                    Err(map_validation_error(&e))
+                } else {
+                    warn!("DHT record validation failed (permissive mode): {}", e);
+                    self.inner.lock().unwrap().put(record)
+                }
+            }
+        }
+    }
+
+    fn get(&self, key: &RecordKey) -> Option<Cow<'_, Record>> {
+        let inner = self.inner.lock().unwrap();
+        let cow = inner.get(key)?;
+        let owned = cow.into_owned();
+        // A tombstone hit is treated as absent
+        if owned.value.first() == Some(&TOMBSTONE_RECORD_PREFIX) {
+            return None;
+        }
+        Some(Cow::Owned(owned))
+    }
+
+    fn remove(&mut self, key: &RecordKey) {
+        // Plain remove is internal (local expiry/republish jobs); the
+        // credential-checked removal is the signed tombstone path in `put`.
+        self.inner.lock().unwrap().remove(key);
+    }
+
+    fn records(&self) -> Self::RecordsIter<'_> {
+        let inner = self.inner.lock().unwrap();
+        let records: Vec<Cow<'_, Record>> = inner
+            .records()
+            .map(|cow| Cow::Owned(cow.into_owned()))
+            .collect();
+        records.into_iter()
+    }
+
+    fn add_provider(&mut self, record: ProviderRecord) -> Result<(), StoreError> {
+        self.inner.lock().unwrap().add_provider(record)
+    }
+
+    fn providers(&self, key: &RecordKey) -> Vec<ProviderRecord> {
+        self.inner.lock().unwrap().providers(key)
+    }
+
+    fn provided(&self) -> Self::ProvidedIter<'_> {
+        let inner = self.inner.lock().unwrap();
+        let provided: Vec<Cow<'_, ProviderRecord>> = inner
+            .provided()
+            .map(|cow| Cow::Owned(cow.into_owned()))
+            .collect();
+        provided.into_iter()
+    }
+
+    fn remove_provider(&mut self, key: &RecordKey, provider: &LibP2PPeerId) {
+        self.inner.lock().unwrap().remove_provider(key, provider);
+    }
+}
