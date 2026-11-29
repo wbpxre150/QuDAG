@@ -3,9 +3,8 @@
 use qudag_network::{
     ConnectionManager, ConnectionUpgradeManager, HolePunchCoordinator, NatInfo, NatTraversalConfig,
     NatTraversalManager, NatType, PortMapping, PortMappingProtocol, RelayManager, StunClient,
-    StunServer, TurnClient, TurnServer,
+    StunServer, TurnServer,
 };
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
@@ -392,25 +391,5 @@ async fn test_concurrent_nat_operations() {
                 println!("Task failed: {}", e);
             }
         }
-    }
-}
-
-/// Helper function to create test NAT configuration
-fn create_test_nat_config() -> NatTraversalConfig {
-    NatTraversalConfig {
-        enable_stun: true,
-        enable_turn: false,
-        enable_upnp: true,
-        enable_nat_pmp: false,
-        enable_hole_punching: true,
-        enable_relay: true,
-        enable_ipv6: false,
-        stun_servers: vec![StunServer::new("127.0.0.1:3478".parse().unwrap(), 1)],
-        turn_servers: vec![],
-        max_relay_connections: 5,
-        hole_punch_timeout: Duration::from_secs(5),
-        detection_interval: Duration::from_secs(60),
-        upgrade_interval: Duration::from_secs(30),
-        port_mapping_lifetime: Duration::from_secs(300),
     }
 }

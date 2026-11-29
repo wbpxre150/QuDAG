@@ -593,8 +593,8 @@ async fn test_network_race_conditions() {
         "Metrics should not be corrupted"
     );
     assert!(
-        final_connections >= 0,
-        "Connection count should not be negative"
+        final_connections <= 1000,
+        "Connection count should not exceed capacity"
     );
 }
 
@@ -769,9 +769,12 @@ async fn test_network_high_concurrency_stress() {
     );
 
     // State consistency assertions
-    assert!(connection_manager.connection_count() >= 0);
-    assert!(final_peers >= 0);
-    assert!(final_routes >= 0);
+    assert!(
+        connection_manager.connection_count() <= 500,
+        "Connection count should not exceed configured capacity"
+    );
+    assert!(final_peers <= 1_000_000, "Connected peers should not exceed configured maximum");
+    assert!(final_routes <= 1_000_000, "Route count should not exceed configured maximum");
 }
 
 /// Test thread-safe data structure consistency
@@ -866,8 +869,8 @@ async fn test_thread_safe_data_structures() {
 
             for i in 0..OPERATIONS_PER_TASK {
                 // Read operations should not interfere with writers
-                let count_before = manager_clone.connection_count();
-                let metrics_before = manager_clone.get_metrics();
+                let _count_before = manager_clone.connection_count();
+                let _metrics_before = manager_clone.get_metrics();
 
                 // Small delay to allow writers to operate
                 tokio::task::yield_now().await;

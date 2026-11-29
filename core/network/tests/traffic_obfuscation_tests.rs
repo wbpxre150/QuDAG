@@ -204,7 +204,7 @@ async fn test_message_queue_with_obfuscation() {
     // Spawn receiver
     let receiver_handle = tokio::spawn(async move {
         let mut count = 0;
-        while let Some(_) = rx.recv().await {
+        while rx.recv().await.is_some() {
             count += 1;
             if count >= 3 {
                 break;

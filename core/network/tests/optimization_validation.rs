@@ -23,8 +23,8 @@ mod tests {
 
     #[test]
     fn test_message_chunking_correctness() {
-        let test_sizes = vec![100, 1024, 10_000, 100_000, 1_000_000];
-        let chunk_size = 8192; // 8KB chunks
+        let test_sizes: Vec<usize> = vec![100, 1024, 10_000, 100_000, 1_000_000];
+        let chunk_size: usize = 8192; // 8KB chunks
 
         for size in test_sizes {
             // Create test data
@@ -38,7 +38,7 @@ mod tests {
             assert_eq!(original, reassembled, "Failed for size {}", size);
 
             // Check chunk counts
-            let expected_chunks = (size + chunk_size - 1) / chunk_size;
+            let expected_chunks = size.div_ceil(chunk_size);
             assert_eq!(
                 chunks.len(),
                 expected_chunks,
@@ -104,7 +104,7 @@ mod tests {
 
                 // Simulate validation work
                 tokio::time::sleep(Duration::from_millis(10)).await;
-                let result = key.len() > 0 && key[0] % 2 == 0;
+                let result = !key.is_empty() && key[0].is_multiple_of(2);
 
                 // Store in cache
                 self.data.write().await.insert(key, result);

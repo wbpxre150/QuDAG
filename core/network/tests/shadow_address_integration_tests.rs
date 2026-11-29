@@ -14,7 +14,7 @@ async fn test_shadow_address_with_dark_resolver() {
     let seed = [42u8; 32];
     let network = NetworkType::Testnet;
     let handler = DefaultShadowAddressHandler::new(network, seed);
-    let manager = ShadowAddressManager::new(network, seed).await;
+    let _manager = ShadowAddressManager::new(network, seed).await;
     let resolver = DarkResolver::new();
 
     // Create a stealth address

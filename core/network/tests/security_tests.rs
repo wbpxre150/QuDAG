@@ -212,11 +212,7 @@ async fn test_timing_attack_resistance() {
     let variance = routing_times
         .iter()
         .map(|t| {
-            let diff = if *t > avg_time {
-                *t - avg_time
-            } else {
-                avg_time - *t
-            };
+            let diff = (*t).abs_diff(avg_time);
             diff.as_nanos() as f64
         })
         .map(|diff| diff * diff)
@@ -464,7 +460,6 @@ async fn test_message_unlinkability() {
 
 /// CRITICAL VULNERABILITY TESTS
 /// These tests validate the critical security vulnerabilities identified in the audit
-
 /// Test for nonce reuse vulnerability (CRITICAL)
 #[tokio::test]
 async fn test_nonce_reuse_vulnerability() {
@@ -810,11 +805,7 @@ async fn test_metadata_exposure() {
         .unwrap()
         .as_secs();
 
-    let timestamp_diff = if envelope.timestamp > timestamp_now {
-        envelope.timestamp - timestamp_now
-    } else {
-        timestamp_now - envelope.timestamp
-    };
+    let timestamp_diff = envelope.timestamp.abs_diff(timestamp_now);
 
     if timestamp_diff < 1 {
         exposures.push("Timestamp reveals precise message creation time");

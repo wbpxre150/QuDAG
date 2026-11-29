@@ -1855,8 +1855,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_bootstrap() {
-        let mut config = DiscoveryConfig::default();
-        config.bootstrap_nodes = vec![SocketAddr::from(([127, 0, 0, 1], 8000))];
+        let config = DiscoveryConfig {
+            bootstrap_nodes: vec![SocketAddr::from(([127, 0, 0, 1], 8000))],
+            ..Default::default()
+        };
 
         let mut discovery = KademliaPeerDiscovery::new(config);
         let (tx, mut rx) = mpsc::channel(10);

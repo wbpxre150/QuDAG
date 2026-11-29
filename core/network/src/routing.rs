@@ -919,7 +919,7 @@ mod tests {
             _: &ShadowAddress,
             onetime: &[u8],
         ) -> Result<bool, ShadowAddressError> {
-            Ok(onetime == &[1, 2, 3, 4])
+            Ok(onetime == [1, 2, 3, 4])
         }
     }
 

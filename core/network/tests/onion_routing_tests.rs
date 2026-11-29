@@ -1,17 +1,14 @@
 //! Comprehensive tests for ML-KEM based onion routing
 
-use qudag_crypto::kem::KeyEncapsulation;
-use qudag_crypto::ml_kem::MlKem768;
 use qudag_network::onion::*;
 use qudag_network::router::Router;
 use qudag_network::types::{MessagePriority, NetworkMessage, PeerId, RoutingStrategy};
 use std::time::Duration;
-use tokio::time::timeout;
 
 #[tokio::test]
 async fn test_ml_kem_onion_router_creation() {
     let router = MLKEMOnionRouter::new().await.unwrap();
-    assert!(router.get_public_key().as_bytes().len() > 0);
+    assert!(!router.get_public_key().as_bytes().is_empty());
 }
 
 #[tokio::test]
@@ -208,7 +205,7 @@ async fn test_router_with_onion_routing() {
     let router = Router::new().await.unwrap();
 
     // Add some test peers
-    for i in 0..10 {
+    for _i in 0..10 {
         router.add_peer(PeerId::random()).await;
     }
 
@@ -254,11 +251,11 @@ async fn test_circuit_teardown() {
 async fn test_layer_size_normalization() {
     let mut layer = OnionLayer::new(vec![1, 2, 3], vec![4, 5, 6, 7, 8], vec![9, 10]);
 
-    let original_size = layer.total_size();
+    let _original_size = layer.total_size();
     layer.normalize_size(4096);
 
     assert_eq!(layer.total_size(), 4096);
-    assert!(layer.padding.len() > 0);
+    assert!(!layer.padding.is_empty());
 }
 
 #[tokio::test]

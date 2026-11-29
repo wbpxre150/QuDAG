@@ -22,7 +22,7 @@ async fn test_complete_onion_routing_system() {
     info!("Starting complete onion routing system test");
 
     // Phase 1: Setup infrastructure
-    let onion_router = Arc::new(Mutex::new(MLKEMOnionRouter::new().await.unwrap()));
+    let _onion_router = Arc::new(Mutex::new(MLKEMOnionRouter::new().await.unwrap()));
     let circuit_manager = Arc::new(Mutex::new(CircuitManager::new()));
     let directory_client = Arc::new(DirectoryClient::new());
     let router = Arc::new(Router::new().await.unwrap());

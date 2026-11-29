@@ -627,7 +627,7 @@ mod tests {
 
         // Generate without custom name
         let addr1 = DarkResolver::generate_dark_address(&public_key, None).unwrap();
-        assert!(addr1.address.len() > 0);
+        assert!(!addr1.address.is_empty());
         assert!(addr1.domain.ends_with(".dark"));
 
         // Generate with custom name
@@ -656,7 +656,7 @@ mod tests {
                 addresses.clone(),
                 Some("Test Node".to_string()),
                 3600, // 1 hour TTL
-                owner_id.clone(),
+                owner_id,
                 &mut rng,
             )
             .unwrap();

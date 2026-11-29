@@ -15,7 +15,7 @@ fn test_secure_transport_is_send_sync() {
     assert_send_sync::<SecureTransport>();
 
     // Verify it can be wrapped in Arc
-    let transport = Arc::new(SecureTransport::new());
+    let _transport = Arc::new(SecureTransport::new());
     assert_send_sync::<Arc<SecureTransport>>();
 
     // Verify the trait object is Send + Sync

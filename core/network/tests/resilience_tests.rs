@@ -424,7 +424,7 @@ async fn test_metrics_consistency() {
 
     // All metrics should be valid (non-negative, finite)
     assert!(final_metrics.messages_per_second >= 0.0);
-    assert!(final_metrics.connections >= 0);
+    assert!(final_metrics.connections <= 50, "Connections should not exceed capacity");
     assert!(final_metrics.avg_latency >= Duration::ZERO);
 
     assert!(queue_metrics.utilization >= 0.0 && queue_metrics.utilization <= 1.0);

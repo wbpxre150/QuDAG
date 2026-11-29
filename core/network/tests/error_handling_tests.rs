@@ -318,7 +318,7 @@ async fn test_concurrent_error_conditions() {
 
     let metrics = manager.get_metrics();
     assert!(metrics.messages_per_second >= 0.0);
-    assert!(metrics.connections >= 0);
+    assert!(metrics.connections <= 5, "Connections should not exceed capacity");
 }
 
 /// Test error message formatting and content
@@ -431,7 +431,7 @@ async fn test_graceful_degradation_with_errors() {
 
     // Metrics should still be accessible
     let metrics = manager.get_metrics();
-    assert!(metrics.connections >= 0);
+    assert!(metrics.connections <= 5, "Connections should not exceed capacity");
 
     // Failed connections still occupy their slots until they are disconnected,
     // and the manager rejects connects beyond max_connections.

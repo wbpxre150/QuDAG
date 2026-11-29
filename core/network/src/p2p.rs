@@ -1290,9 +1290,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_start() {
-        let mut config = NetworkConfig::default();
-        config.listen_addrs = vec!["/ip4/127.0.0.1/tcp/0".to_string()];
-        config.enable_mdns = false; // Disable MDNS for tests
+        let config = NetworkConfig {
+            listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+            enable_mdns: false, // Disable MDNS for tests
+            ..Default::default()
+        };
 
         let (mut node, handle) = P2PNode::new(config).await.unwrap();
         node.start().await.unwrap();

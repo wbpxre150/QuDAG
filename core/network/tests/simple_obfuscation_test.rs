@@ -2,8 +2,6 @@
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     #[test]
     fn test_standard_message_sizes() {
         use qudag_network::traffic_obfuscation::{DEFAULT_MESSAGE_SIZE, STANDARD_MESSAGE_SIZES};
@@ -29,7 +27,7 @@ mod tests {
     fn test_obfuscation_patterns() {
         use qudag_network::traffic_obfuscation::ObfuscationPattern;
 
-        let patterns = vec![
+        let patterns = [
             ObfuscationPattern::Http,
             ObfuscationPattern::Https,
             ObfuscationPattern::WebSocket,
@@ -48,7 +46,6 @@ mod tests {
         let _obfuscator = TrafficObfuscator::new(config);
 
         // If we get here, creation succeeded
-        assert!(true);
     }
 
     #[tokio::test]
@@ -59,6 +56,5 @@ mod tests {
         let (_queue, _rx) = MessageQueue::with_obfuscation(config);
 
         // If we get here, creation succeeded
-        assert!(true);
     }
 }

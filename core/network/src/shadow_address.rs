@@ -842,7 +842,6 @@ impl ShadowAddressMixer {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use std::convert::TryInto;
 
     // Proptest strategy for generating network types
     fn arb_network_type() -> impl Strategy<Value = NetworkType> {
@@ -991,7 +990,7 @@ mod tests {
             let unexpired = addr
                 .metadata
                 .expires_at
-                .map_or(true, |expires_at| DefaultShadowAddressHandler::current_timestamp() <= expires_at);
+                .is_none_or(|expires_at| DefaultShadowAddressHandler::current_timestamp() <= expires_at);
             prop_assert_eq!(
                 valid,
                 addr.view_key.len() == 32 && addr.spend_key.len() == 32 && unexpired

@@ -1796,230 +1796,6 @@ pub struct ConnectionStatistics {
     pub load_balancing_stats: LoadBalancingStats,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Instant;
-    use tokio::time::Duration;
-
-    fn setup_test_config() -> SecureConfig {
-        SecureConfig {
-            transport_keys: TransportKeys::generate(),
-            timeout: std::time::Duration::from_secs(5),
-            keepalive: std::time::Duration::from_secs(10),
-        }
-    }
-
-    /// Starts a loopback QUIC server with a self-signed certificate for the
-    /// `qudag` server name and returns a client endpoint that trusts it, plus
-    /// the server address and endpoint (kept alive by the caller).
-    fn loopback_quic() -> (Endpoint, SocketAddr, Endpoint) {
-        let cert = rcgen::generate_simple_self_signed(vec!["qudag".to_string()]).unwrap();
-        let cert_der = cert.cert.der().clone();
-        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
-
-        let server_config = quinn::ServerConfig::with_single_cert(vec![cert_der.clone()], key)
-            .expect("server config");
-        let server = Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
-            .expect("server endpoint");
-        let server_addr = server.local_addr().unwrap();
-
-        let acceptor = server.clone();
-        tokio::spawn(async move {
-            while let Some(incoming) = acceptor.accept().await {
-                tokio::spawn(async move {
-                    if let Ok(conn) = incoming.await {
-                        // Hold the connection open until the client goes away.
-                        let _ = conn.closed().await;
-                    }
-                });
-            }
-        });
-
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert_der).unwrap();
-        let client_config =
-            quinn::ClientConfig::with_root_certificates(Arc::new(roots)).expect("client config");
-        let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
-        client.set_default_client_config(client_config);
-
-        (client, server_addr, server)
-    }
-
-    #[tokio::test]
-    async fn test_secure_connection() {
-        let test_config = setup_test_config();
-        // Set up a loopback QUIC server and a client endpoint that trusts it
-        let (endpoint, test_addr, _server) = loopback_quic();
-
-        // Create secure connection
-        let mut connection = SecureConnection::new(&endpoint, test_addr, test_config)
-            .await
-            .expect("Failed to create secure connection");
-
-        // Test sending encrypted message
-        let test_data = Bytes::from(b"test message".to_vec());
-        connection
-            .send(test_data)
-            .await
-            .expect("Failed to send message");
-    }
-
-    #[tokio::test]
-    async fn test_connection_management() {
-        let manager = ConnectionManager::new(2);
-        let peer1 = PeerId::random();
-        let peer2 = PeerId::random();
-        let peer3 = PeerId::random();
-
-        // Test connection limit
-        assert!(manager.connect(peer1).await.is_ok());
-        assert!(manager.connect(peer2).await.is_ok());
-        assert!(manager.connect(peer3).await.is_err()); // Rejected: max connections reached
-
-        assert_eq!(manager.connection_count(), 2);
-
-        // Test status updates
-        manager.update_status(peer1, ConnectionStatus::Connected);
-        assert_eq!(
-            manager.get_status(&peer1),
-            Some(ConnectionStatus::Connected)
-        );
-
-        // Test disconnection
-        manager.disconnect(&peer1);
-        assert_eq!(manager.get_status(&peer1), None);
-        assert_eq!(manager.connection_count(), 1);
-
-        // Test metrics
-        manager.update_metrics(1000.0, 50);
-        let metrics = manager.get_metrics();
-        assert_eq!(metrics.messages_per_second, 1000.0);
-        assert_eq!(metrics.connections, 1);
-    }
-
-    #[tokio::test]
-    async fn bench_route_computation() {
-        // Room for every peer: connects beyond max_connections are rejected
-        let manager = ConnectionManager::new(1000);
-        let _rng = rand::thread_rng();
-        let mut latencies = Vec::new();
-
-        for _ in 0..1000 {
-            let peer = PeerId::random();
-            let start = Instant::now();
-            manager.connect(peer).await.unwrap();
-            latencies.push(start.elapsed());
-        }
-
-        let avg_latency = latencies.iter().sum::<Duration>() / latencies.len() as u32;
-        let max_latency = latencies.iter().max().unwrap();
-
-        println!("Route Computation Benchmark:");
-        println!("Average latency: {:?}", avg_latency);
-        println!("Maximum latency: {:?}", max_latency);
-        println!("Total routes: {}", manager.connection_count());
-    }
-
-    #[tokio::test]
-    async fn bench_cache_efficiency() {
-        // Room for every peer: connects beyond max_connections are rejected
-        let manager = ConnectionManager::new(1000);
-        let mut hit_count = 0;
-        let iterations = 1000;
-
-        for _ in 0..iterations {
-            let peer = PeerId::random();
-            let _start = Instant::now();
-
-            // Try to get from pool first
-            if let Some(_) = manager.connection_pool.get(&peer) {
-                hit_count += 1;
-            } else {
-                manager.connect(peer).await.unwrap();
-            }
-        }
-
-        let hit_rate = (hit_count as f64 / iterations as f64) * 100.0;
-        println!("Cache Efficiency Benchmark:");
-        println!("Cache hit rate: {:.2}%", hit_rate);
-        println!("Pool size: {}", manager.connection_pool.len());
-    }
-
-    #[tokio::test]
-    async fn bench_circuit_setup() {
-        let test_config = setup_test_config();
-        let (endpoint, test_addr, _server) = loopback_quic();
-
-        let mut setup_times = Vec::new();
-        for _ in 0..100 {
-            let start = Instant::now();
-            let _connection = SecureConnection::new(&endpoint, test_addr, test_config.clone())
-                .await
-                .expect("circuit setup");
-            setup_times.push(start.elapsed());
-        }
-
-        let avg_setup = setup_times.iter().sum::<Duration>() / setup_times.len() as u32;
-        println!("Circuit Setup Benchmark:");
-        println!("Average setup time: {:?}", avg_setup);
-    }
-
-    #[tokio::test]
-    async fn bench_connection_pooling() {
-        let manager = ConnectionManager::with_pool_timeout(1000, Duration::from_secs(60));
-        let test_peers: Vec<PeerId> = (0..100).map(|_| PeerId::random()).collect();
-        let mut reuse_times = Vec::new();
-
-        // Setup initial connections
-        for peer in test_peers.iter() {
-            manager.connect(*peer).await.unwrap();
-        }
-
-        // Test connection reuse
-        for peer in test_peers.iter() {
-            let start = Instant::now();
-            manager.connect(*peer).await.unwrap();
-            reuse_times.push(start.elapsed());
-        }
-
-        let avg_reuse = reuse_times.iter().sum::<Duration>() / reuse_times.len() as u32;
-        println!("Connection Pooling Benchmark:");
-        println!("Average reuse time: {:?}", avg_reuse);
-        println!(
-            "Pool utilization: {:.2}%",
-            (manager.get_queue_metrics().utilization * 100.0)
-        );
-    }
-
-    #[tokio::test]
-    async fn bench_message_throughput() {
-        let test_config = setup_test_config();
-        let (endpoint, test_addr, _server) = loopback_quic();
-
-        let mut connection = SecureConnection::new(&endpoint, test_addr, test_config)
-            .await
-            .unwrap();
-        let start = Instant::now();
-        let message_count = 10000;
-        let message_size = 1024; // 1KB messages
-
-        for _ in 0..message_count {
-            let data = Bytes::from(vec![1u8; message_size]);
-            connection.send(data).await.unwrap();
-        }
-
-        let elapsed = start.elapsed();
-        let throughput = message_count as f64 / elapsed.as_secs_f64();
-        let mb_per_sec = (throughput * message_size as f64) / (1024.0 * 1024.0);
-
-        println!("Message Throughput Benchmark:");
-        println!("Messages per second: {:.2}", throughput);
-        println!("Throughput: {:.2} MB/s", mb_per_sec);
-        println!("Total time: {:?}", elapsed);
-    }
-}
-
 /// Implementations for new structures
 impl ConnectionMultiplexer {
     /// Create new connection multiplexer
@@ -2437,5 +2213,229 @@ impl Default for WarmingConfig {
             warming_retries: 3,
             predictive_threshold: 0.8,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use tokio::time::Duration;
+
+    fn setup_test_config() -> SecureConfig {
+        SecureConfig {
+            transport_keys: TransportKeys::generate(),
+            timeout: std::time::Duration::from_secs(5),
+            keepalive: std::time::Duration::from_secs(10),
+        }
+    }
+
+    /// Starts a loopback QUIC server with a self-signed certificate for the
+    /// `qudag` server name and returns a client endpoint that trusts it, plus
+    /// the server address and endpoint (kept alive by the caller).
+    fn loopback_quic() -> (Endpoint, SocketAddr, Endpoint) {
+        let cert = rcgen::generate_simple_self_signed(vec!["qudag".to_string()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+
+        let server_config = quinn::ServerConfig::with_single_cert(vec![cert_der.clone()], key)
+            .expect("server config");
+        let server = Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+            .expect("server endpoint");
+        let server_addr = server.local_addr().unwrap();
+
+        let acceptor = server.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = acceptor.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        // Hold the connection open until the client goes away.
+                        let _ = conn.closed().await;
+                    }
+                });
+            }
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_config =
+            quinn::ClientConfig::with_root_certificates(Arc::new(roots)).expect("client config");
+        let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
+        client.set_default_client_config(client_config);
+
+        (client, server_addr, server)
+    }
+
+    #[tokio::test]
+    async fn test_secure_connection() {
+        let test_config = setup_test_config();
+        // Set up a loopback QUIC server and a client endpoint that trusts it
+        let (endpoint, test_addr, _server) = loopback_quic();
+
+        // Create secure connection
+        let mut connection = SecureConnection::new(&endpoint, test_addr, test_config)
+            .await
+            .expect("Failed to create secure connection");
+
+        // Test sending encrypted message
+        let test_data = Bytes::from(b"test message".to_vec());
+        connection
+            .send(test_data)
+            .await
+            .expect("Failed to send message");
+    }
+
+    #[tokio::test]
+    async fn test_connection_management() {
+        let manager = ConnectionManager::new(2);
+        let peer1 = PeerId::random();
+        let peer2 = PeerId::random();
+        let peer3 = PeerId::random();
+
+        // Test connection limit
+        assert!(manager.connect(peer1).await.is_ok());
+        assert!(manager.connect(peer2).await.is_ok());
+        assert!(manager.connect(peer3).await.is_err()); // Rejected: max connections reached
+
+        assert_eq!(manager.connection_count(), 2);
+
+        // Test status updates
+        manager.update_status(peer1, ConnectionStatus::Connected);
+        assert_eq!(
+            manager.get_status(&peer1),
+            Some(ConnectionStatus::Connected)
+        );
+
+        // Test disconnection
+        manager.disconnect(&peer1);
+        assert_eq!(manager.get_status(&peer1), None);
+        assert_eq!(manager.connection_count(), 1);
+
+        // Test metrics
+        manager.update_metrics(1000.0, 50);
+        let metrics = manager.get_metrics();
+        assert_eq!(metrics.messages_per_second, 1000.0);
+        assert_eq!(metrics.connections, 1);
+    }
+
+    #[tokio::test]
+    async fn bench_route_computation() {
+        // Room for every peer: connects beyond max_connections are rejected
+        let manager = ConnectionManager::new(1000);
+        let _rng = rand::thread_rng();
+        let mut latencies = Vec::new();
+
+        for _ in 0..1000 {
+            let peer = PeerId::random();
+            let start = Instant::now();
+            manager.connect(peer).await.unwrap();
+            latencies.push(start.elapsed());
+        }
+
+        let avg_latency = latencies.iter().sum::<Duration>() / latencies.len() as u32;
+        let max_latency = latencies.iter().max().unwrap();
+
+        println!("Route Computation Benchmark:");
+        println!("Average latency: {:?}", avg_latency);
+        println!("Maximum latency: {:?}", max_latency);
+        println!("Total routes: {}", manager.connection_count());
+    }
+
+    #[tokio::test]
+    async fn bench_cache_efficiency() {
+        // Room for every peer: connects beyond max_connections are rejected
+        let manager = ConnectionManager::new(1000);
+        let mut hit_count = 0;
+        let iterations = 1000;
+
+        for _ in 0..iterations {
+            let peer = PeerId::random();
+            let _start = Instant::now();
+
+            // Try to get from pool first
+            if manager.connection_pool.get(&peer).is_some() {
+                hit_count += 1;
+            } else {
+                manager.connect(peer).await.unwrap();
+            }
+        }
+
+        let hit_rate = (hit_count as f64 / iterations as f64) * 100.0;
+        println!("Cache Efficiency Benchmark:");
+        println!("Cache hit rate: {:.2}%", hit_rate);
+        println!("Pool size: {}", manager.connection_pool.len());
+    }
+
+    #[tokio::test]
+    async fn bench_circuit_setup() {
+        let test_config = setup_test_config();
+        let (endpoint, test_addr, _server) = loopback_quic();
+
+        let mut setup_times = Vec::new();
+        for _ in 0..100 {
+            let start = Instant::now();
+            let _connection = SecureConnection::new(&endpoint, test_addr, test_config.clone())
+                .await
+                .expect("circuit setup");
+            setup_times.push(start.elapsed());
+        }
+
+        let avg_setup = setup_times.iter().sum::<Duration>() / setup_times.len() as u32;
+        println!("Circuit Setup Benchmark:");
+        println!("Average setup time: {:?}", avg_setup);
+    }
+
+    #[tokio::test]
+    async fn bench_connection_pooling() {
+        let manager = ConnectionManager::with_pool_timeout(1000, Duration::from_secs(60));
+        let test_peers: Vec<PeerId> = (0..100).map(|_| PeerId::random()).collect();
+        let mut reuse_times = Vec::new();
+
+        // Setup initial connections
+        for peer in test_peers.iter() {
+            manager.connect(*peer).await.unwrap();
+        }
+
+        // Test connection reuse
+        for peer in test_peers.iter() {
+            let start = Instant::now();
+            manager.connect(*peer).await.unwrap();
+            reuse_times.push(start.elapsed());
+        }
+
+        let avg_reuse = reuse_times.iter().sum::<Duration>() / reuse_times.len() as u32;
+        println!("Connection Pooling Benchmark:");
+        println!("Average reuse time: {:?}", avg_reuse);
+        println!(
+            "Pool utilization: {:.2}%",
+            (manager.get_queue_metrics().utilization * 100.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn bench_message_throughput() {
+        let test_config = setup_test_config();
+        let (endpoint, test_addr, _server) = loopback_quic();
+
+        let mut connection = SecureConnection::new(&endpoint, test_addr, test_config)
+            .await
+            .unwrap();
+        let start = Instant::now();
+        let message_count = 10000;
+        let message_size = 1024; // 1KB messages
+
+        for _ in 0..message_count {
+            let data = Bytes::from(vec![1u8; message_size]);
+            connection.send(data).await.unwrap();
+        }
+
+        let elapsed = start.elapsed();
+        let throughput = message_count as f64 / elapsed.as_secs_f64();
+        let mb_per_sec = (throughput * message_size as f64) / (1024.0 * 1024.0);
+
+        println!("Message Throughput Benchmark:");
+        println!("Messages per second: {:.2}", throughput);
+        println!("Throughput: {:.2} MB/s", mb_per_sec);
+        println!("Total time: {:?}", elapsed);
     }
 }
