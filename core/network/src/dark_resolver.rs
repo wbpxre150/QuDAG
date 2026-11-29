@@ -11,7 +11,7 @@ use thiserror::Error;
 use qudag_crypto::ml_dsa::{MlDsaError, MlDsaKeyPair, MlDsaPublicKey};
 use qudag_crypto::ml_kem::MlKem768;
 
-use crate::dht_validation::{DARK_DOMAIN_RECORD_PREFIX, PEER_ID_INDEX_RECORD_PREFIX};
+use crate::dht_validation::{DARK_DOMAIN_RECORD_PREFIX, PEER_ID_INDEX_RECORD_PREFIX, TOMBSTONE_RECORD_PREFIX};
 use crate::types::NetworkAddress;
 use crate::types::PeerId;
 
@@ -141,7 +141,7 @@ impl DarkDomainRecord {
         let message = self.to_signable_bytes()?;
         public_key
             .verify(&message, &self.signature)
-            .map_err(DarkResolverError::MlDsaError)?;
+            .map_err(|_| DarkResolverError::InvalidSignature)?;
         Ok(())
     }
 
@@ -544,7 +544,7 @@ impl DarkResolver {
                     return Err(DarkResolverError::DomainExpired);
                 }
                 // Verify signature
-                record.verify_signature()?;
+                record.verify_signature().map_err(|_| DarkResolverError::InvalidSignature)?;
                 return Ok(record.clone());
             }
         }
@@ -565,7 +565,7 @@ impl DarkResolver {
                 if record.is_expired() {
                     return Err(DarkResolverError::DomainExpired);
                 }
-                record.verify_signature()?;
+                record.verify_signature().map_err(|_| DarkResolverError::InvalidSignature)?;
 
                 // Cache locally
                 let mut domains = self
@@ -721,6 +721,89 @@ impl DarkResolver {
         }
 
         Ok(count)
+    }
+
+    /// Remove a .dark domain.
+    ///
+    /// Ownership is enforced: the `signing_keypair` must own the current
+    /// record (compared against the record's signing public key) before
+    /// removal proceeds. Removal is expressed as an owner-signed tombstone
+    /// record (see [`DarkDomainRemovalRecord`]) written to the DHT under the
+    /// same key; the local cache is then cleared.
+    pub fn remove_domain(
+        &self,
+        domain: &str,
+        signing_keypair: &MlDsaKeyPair,
+    ) -> Result<(), DarkResolverError> {
+        // Load the current record (verifies signature + expiry)
+        let record = self.lookup_domain(domain)?;
+
+        // Owner-key check: only the record owner may remove it
+        if record.signing_public_key != signing_keypair.public_key() {
+            return Err(DarkResolverError::InvalidSignature);
+        }
+
+        // Express removal as an owner-signed tombstone in the DHT
+        if let Some(dht) = &self.dht_client {
+            let key = Self::domain_to_dht_key(domain);
+            if key.len() != 32 {
+                return Err(DarkResolverError::DhtError(format!(
+                    "unexpected domain key length: {}",
+                    key.len()
+                )));
+            }
+            let mut domain_key = [0u8; 32];
+            domain_key.copy_from_slice(&key);
+
+            let tombstone = DarkDomainRemovalRecord::new(
+                domain_key,
+                signing_keypair,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|e| DarkResolverError::CryptoError(e.to_string()))?
+                    .as_secs(),
+            )?;
+
+            let mut value = vec![TOMBSTONE_RECORD_PREFIX];
+            value.extend_from_slice(
+                &bincode::serialize(&tombstone)
+                    .map_err(|e| DarkResolverError::DhtError(e.to_string()))?,
+            );
+            dht.put(&key, &value)?;
+
+            // Free the PeerId for future registrations
+            let peer_key = Self::peer_id_to_dht_key(&record.owner_id);
+            dht.remove(&peer_key)?;
+        }
+
+        // Remove from local storage
+        {
+            let mut domains = self
+                .domains
+                .write()
+                .map_err(|_| DarkResolverError::StorageError)?;
+            domains.remove(domain);
+
+            // Remove the reverse-lookup entry
+            let dark_address = Self::generate_dark_address(&record.signing_public_key, None)?;
+            let mut reverse = self
+                .reverse_lookup
+                .write()
+                .map_err(|_| DarkResolverError::StorageError)?;
+            reverse.remove(&dark_address.address);
+        }
+
+        Ok(())
+    }
+
+    /// Check whether `signing_public_key` owns the domain's current record.
+    pub fn owns_domain(
+        &self,
+        domain: &str,
+        signing_public_key: &[u8],
+    ) -> Result<bool, DarkResolverError> {
+        let record = self.lookup_domain(domain)?;
+        Ok(record.signing_public_key == signing_public_key)
     }
 
     /// Validates a .dark domain name format

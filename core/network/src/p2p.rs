@@ -118,6 +118,11 @@ use crate::routing::Router;
 // use crate::optimized::message_chunking::{MessageChunker, ChunkerConfig, ChunkedMessage};
 use crate::types::{MessagePriority, NetworkMessage};
 
+/// Response channel for a DHT put query
+type DhtPutResponse = oneshot::Sender<Result<(), Box<dyn Error + Send + Sync>>>;
+
+/// Response channel for a DHT get query
+type DhtGetResponse = oneshot::Sender<Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>>>;
 /// Configuration for the P2P network node
 #[derive(Debug, Clone)]
 pub struct NetworkConfig {
@@ -170,7 +175,7 @@ impl Default for NetworkConfig {
             enable_quic: false,
             enable_websocket: true,
             gossipsub_config: None,
-            kad_replication_factor: 20,
+            kad_replication_factor: 7,
             enable_dht_validation: true,
             strict_dht_validation: true,
             max_dht_record_size: 10_000,
@@ -255,6 +260,28 @@ pub enum P2PCommand {
     GetListeners {
         response: oneshot::Sender<Vec<Multiaddr>>,
     },
+    /// Add a peer address to the Kademlia routing table
+    AddAddress {
+        peer_id: LibP2PPeerId,
+        addr: Multiaddr,
+        response: DhtPutResponse,
+    },
+    /// Store a value in the Kademlia DHT
+    DhtPut {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        response: DhtPutResponse,
+    },
+    /// Retrieve a value from the Kademlia DHT
+    DhtGet {
+        key: Vec<u8>,
+        response: DhtGetResponse,
+    },
+    /// Remove a value from the Kademlia DHT
+    DhtRemove {
+        key: Vec<u8>,
+        response: DhtPutResponse,
+    },
 }
 
 /// Events emitted by the P2P network
@@ -305,6 +332,10 @@ pub struct P2PNode {
     connected_peers: HashSet<LibP2PPeerId>,
     /// Pending requests
     pending_requests: HashMap<String, oneshot::Sender<QuDagResponse>>,
+    /// Pending DHT put queries awaiting confirmation
+    pending_dht_puts: HashMap<kad::QueryId, DhtPutResponse>,
+    /// Pending DHT get queries awaiting results
+    pending_dht_gets: HashMap<kad::QueryId, DhtGetResponse>,
     /// Metrics recorder
     #[allow(dead_code)]
     metrics: Option<()>, // TODO: Use proper metrics type
@@ -419,6 +450,23 @@ impl P2PHandle {
         }
     }
 
+    /// Add a peer address to the Kademlia routing table
+    pub async fn add_address(
+        &self,
+        peer_id: LibP2PPeerId,
+        addr: Multiaddr,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(P2PCommand::AddAddress {
+                peer_id,
+                addr,
+                response: tx,
+            })
+            .map_err(|_| "P2P node offline")?;
+        rx.await.map_err(|_| "Command failed")?
+    }
+
     /// Get listeners
     pub async fn listeners(&self) -> Vec<Multiaddr> {
         let (tx, rx) = oneshot::channel();
@@ -437,6 +485,47 @@ impl P2PHandle {
     pub async fn next_event(&self) -> Option<P2PEvent> {
         let mut event_rx = self.event_rx.lock().await;
         event_rx.recv().await
+    }
+
+    /// Store a value in the Kademlia DHT
+    pub async fn dht_put(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(P2PCommand::DhtPut {
+                key,
+                value,
+                response: tx,
+            })
+            .map_err(|_| "P2P node offline")?;
+        rx.await.map_err(|_| "Command failed")?
+    }
+
+    /// Retrieve a value from the Kademlia DHT
+    pub async fn dht_get(
+        &self,
+        key: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(P2PCommand::DhtGet { key, response: tx })
+            .map_err(|_| "P2P node offline")?;
+        rx.await.map_err(|_| "Command failed")?
+    }
+
+    /// Remove a value from the Kademlia DHT
+    pub async fn dht_remove(
+        &self,
+        key: Vec<u8>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(P2PCommand::DhtRemove { key, response: tx })
+            .map_err(|_| "P2P node offline")?;
+        rx.await.map_err(|_| "Command failed")?
     }
 }
 
@@ -572,6 +661,8 @@ impl P2PNode {
             command_rx,
             connected_peers: HashSet::new(),
             pending_requests: HashMap::new(),
+            pending_dht_puts: HashMap::new(),
+            pending_dht_gets: HashMap::new(),
             metrics,
             config,
             // message_chunker,
@@ -747,6 +838,51 @@ impl P2PNode {
             }
             kad::Event::InboundRequest { request } => {
                 debug!("Kademlia inbound request: {:?}", request);
+            }
+            kad::Event::OutboundQueryProgressed {
+                id,
+                result: QueryResult::PutRecord(result),
+                ..
+            } => {
+                // Handle DHT put query result
+                if let Some(response_tx) = self.pending_dht_puts.remove(&id) {
+                    match result {
+                        Ok(_) => {
+                            let _ = response_tx.send(Ok(()));
+                        }
+                        Err(e) => {
+                            warn!("DHT put failed: {:?}", e);
+                            let _ = response_tx
+                                .send(Err(format!("DHT put failed: {:?}", e).into()));
+                        }
+                    }
+                }
+            }
+            kad::Event::OutboundQueryProgressed {
+                id,
+                result: QueryResult::GetRecord(result),
+                ..
+            } => {
+                // Handle DHT get query result
+                if let Some(response_tx) = self.pending_dht_gets.remove(&id) {
+                    match result {
+                        Ok(kad::GetRecordOk::FoundRecord(peer_record)) => {
+                            let value = peer_record.record.value.clone();
+                            let _ = response_tx.send(Ok(Some(value)));
+                        }
+                        Ok(kad::GetRecordOk::FinishedWithNoAdditionalRecord { .. }) => {
+                            let _ = response_tx.send(Ok(None));
+                        }
+                        Err(kad::GetRecordError::NotFound { .. }) => {
+                            let _ = response_tx.send(Ok(None));
+                        }
+                        Err(e) => {
+                            warn!("DHT get failed: {:?}", e);
+                            let _ = response_tx
+                                .send(Err(format!("DHT get failed: {:?}", e).into()));
+                        }
+                    }
+                }
             }
             kad::Event::OutboundQueryProgressed {
                 result: QueryResult::GetClosestPeers(Ok(ok)),
@@ -1063,6 +1199,32 @@ impl P2PNode {
                 let listeners = self.swarm.listeners().cloned().collect();
                 let _ = response.send(listeners);
             }
+            P2PCommand::AddAddress {
+                peer_id,
+                addr,
+                response,
+            } => {
+                let result = self.add_address_internal(peer_id, addr).await;
+                let _ = response.send(result);
+            }
+            P2PCommand::DhtPut {
+                key,
+                value,
+                response,
+            } => {
+                // Pass the response channel to the internal method; it fires
+                // when the DHT query completes
+                self.dht_put_internal(key, value, response).await;
+            }
+            P2PCommand::DhtGet { key, response } => {
+                // Pass the response channel to the internal method; it fires
+                // when the DHT query completes
+                self.dht_get_internal(key, response).await;
+            }
+            P2PCommand::DhtRemove { key, response } => {
+                let result = self.dht_remove_internal(key).await;
+                let _ = response.send(result);
+            }
         }
     }
 
@@ -1173,6 +1335,84 @@ impl P2PNode {
         self.swarm
             .dial(peer_addr)
             .map_err(|e| format!("Dial error: {}", e))?;
+        Ok(())
+    }
+
+    /// Internal DHT put method
+    async fn dht_put_internal(
+        &mut self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        response_tx: DhtPutResponse,
+    ) {
+        let record = kad::Record::new(key, value);
+
+        match self
+            .swarm
+            .behaviour_mut()
+            .kademlia
+            .put_record(record, kad::Quorum::One)
+        {
+            Ok(query_id) => {
+                // Store the response channel to send the result when the query completes
+                self.pending_dht_puts.insert(query_id, response_tx);
+            }
+            Err(e) => {
+                // The record was not stored locally (e.g. validation failure);
+                // there is no query to await, so fail fast with the error.
+                warn!("DHT put failed to start: {}", e);
+                let _ = response_tx.send(Err(format!("DHT put failed: {}", e).into()));
+            }
+        }
+    }
+
+    /// Internal DHT get method
+    async fn dht_get_internal(
+        &mut self,
+        key: Vec<u8>,
+        response_tx: DhtGetResponse,
+    ) {
+        let record_key = kad::RecordKey::new(&key);
+
+        let query_id = self
+            .swarm
+            .behaviour_mut()
+            .kademlia
+            .get_record(record_key);
+
+        // Store the response channel to send the result when the query completes
+        self.pending_dht_gets.insert(query_id, response_tx);
+    }
+
+    /// Internal DHT remove method
+    ///
+    /// `remove_record` in libp2p-kad 0.49 is a local-only operation (no
+    /// `QueryResult::RemoveRecord` and no `OutboundQueryProgressed` event is
+    /// emitted for it); it removes the record from local storage when this
+    /// node is the publisher. Removal is therefore resolved synchronously.
+    async fn dht_remove_internal(
+        &mut self,
+        key: Vec<u8>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let record_key = kad::RecordKey::new(&key);
+
+        self.swarm
+            .behaviour_mut()
+            .kademlia
+            .remove_record(&record_key);
+
+        Ok(())
+    }
+
+    /// Internal add-address method
+    async fn add_address_internal(
+        &mut self,
+        peer_id: LibP2PPeerId,
+        addr: Multiaddr,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        // Routing-table update is best-effort (bucket-full/failed updates are
+        // logged inside kademlia); the dial itself is what carries the DHT query.
+        self.swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
         Ok(())
     }
 
@@ -1343,5 +1583,27 @@ mod tests {
             handle.unsubscribe(topic).await.unwrap();
         })
         .await;
+    }
+
+    #[test]
+    fn test_dht_replication_default_is_seven() {
+        let config = NetworkConfig::default();
+        assert_eq!(config.kad_replication_factor, 7);
+    }
+
+    #[test]
+    fn test_dht_replication_factor_configurable() {
+        let config = NetworkConfig {
+            kad_replication_factor: 3,
+            ..Default::default()
+        };
+        assert_eq!(config.kad_replication_factor, 3);
+
+        // A custom large value is also honored (kept configurable)
+        let config_large = NetworkConfig {
+            kad_replication_factor: 20,
+            ..Default::default()
+        };
+        assert_eq!(config_large.kad_replication_factor, 20);
     }
 }

@@ -3,7 +3,7 @@ use qudag_crypto::fingerprint::Fingerprint;
 use qudag_dag::Dag;
 use qudag_network::dark_resolver::{DarkResolver, DarkResolverError};
 use qudag_network::types::NetworkAddress;
-use qudag_network::P2PNode;
+use qudag_network::{P2PNode, P2PDhtAdapter};
 use rand::{thread_rng, Rng};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -634,16 +634,24 @@ enum ExchangeCommands {
 
 #[derive(Subcommand)]
 enum AddressCommands {
-    /// Register a dark address
+    /// Register a dark address. Without --peer this is local-only (in-memory; not stored in the DHT).
     Register {
         /// Domain name
         domain: String,
+
+        /// Peer multiaddr to back the record with the DHT (must carry /p2p/<PeerId>)
+        #[arg(long, value_name = "<multiaddr>")]
+        peer: Option<String>,
     },
 
-    /// Resolve a dark address
+    /// Resolve a dark address. Without --peer this is local-only (in-memory; not stored in the DHT).
     Resolve {
         /// Domain name
         domain: String,
+
+        /// Peer multiaddr to back the record with the DHT (must carry /p2p/<PeerId>)
+        #[arg(long, value_name = "<multiaddr>")]
+        peer: Option<String>,
     },
 
     /// Generate a shadow address
@@ -939,11 +947,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Commands::Address { command } => match command {
-            AddressCommands::Register { domain } => {
+            AddressCommands::Register { domain, peer } => {
                 info!("Registering dark address: {}", domain);
                 println!("Registering dark address: {}", domain);
 
-                let resolver = DarkResolver::new();
+                // Attach mode: back the resolver with the DHT over a short-lived node
+                let (resolver, node_task) = match build_attached_resolver(peer.as_deref()).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("✗ Error setting up attached node: {}", e);
+                        std::process::exit(1);
+                    }
+                };
+
                 let test_address = NetworkAddress::new([127, 0, 0, 1], 8080);
                 let mut rng = thread_rng();
 
@@ -993,12 +1009,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("✗ Error registering domain: {:?}", e);
                     }
                 }
+                if let Some(task) = node_task {
+                    task.abort();
+                }
             }
-            AddressCommands::Resolve { domain } => {
+            AddressCommands::Resolve { domain, peer } => {
                 info!("Resolving dark address: {}", domain);
                 println!("Resolving dark address: {}", domain);
 
-                let resolver = DarkResolver::new();
+                // Attach mode: back the resolver with the DHT over a short-lived node
+                let (resolver, node_task) = match build_attached_resolver(peer.as_deref()).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("✗ Error setting up attached node: {}", e);
+                        std::process::exit(1);
+                    }
+                };
 
                 match resolver.lookup_domain(&domain) {
                     Ok(record) => {
@@ -1035,6 +1061,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(e) => {
                         println!("✗ Error resolving domain: {:?}", e);
                     }
+                }
+                if let Some(task) = node_task {
+                    task.abort();
                 }
             }
             AddressCommands::Shadow { ttl } => {
@@ -1678,6 +1707,82 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Extract the embedded `PeerId` from a multiaddr (`/ip4/.../p2p/<PeerId>`).
+fn peer_id_from_multiaddr(
+    addr: &libp2p::core::multiaddr::Multiaddr,
+) -> Option<libp2p::PeerId> {
+    use libp2p::core::multiaddr::Protocol;
+    addr.iter().find_map(|p| match p {
+        Protocol::P2p(peer_id) => Some(peer_id),
+        _ => None,
+    })
+}
+
+/// Build a short-lived P2P node (fresh ephemeral identity, mDNS off), dial the
+/// given peer explicitly, wait (bounded) for the connection to come up, and
+/// return the DHT-backed resolver plus the background node task.
+///
+/// Without `peer`, the resolver is local-only (in-memory, not stored in the DHT).
+async fn build_attached_resolver(
+    peer: Option<&str>,
+) -> Result<(DarkResolver, Option<tokio::task::JoinHandle<()>>), Box<dyn std::error::Error>> {
+    let Some(peer) = peer else {
+        return Ok((DarkResolver::new(), None));
+    };
+
+    // --peer must carry /p2p/<PeerId>
+    let peer_addr: libp2p::core::multiaddr::Multiaddr = peer
+        .parse()
+        .map_err(|e| format!("Invalid --peer multiaddr '{}': {}", peer, e))?;
+    let expected_peer_id = peer_id_from_multiaddr(&peer_addr)
+        .ok_or_else(|| format!("--peer multiaddr '{}' is missing the /p2p/<PeerId> component", peer))?;
+
+    let p2p_config = qudag_network::p2p::NetworkConfig {
+        listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+        enable_mdns: false,
+        ..Default::default()
+    };
+
+    let (mut node, handle) = P2PNode::new(p2p_config).await?;
+    node.start().await?;
+
+    let node_task = tokio::spawn(async move {
+        if let Err(e) = node.run().await {
+            tracing::error!("attach-mode P2P node error: {}", e);
+        }
+    });
+
+    // Explicitly dial the peer and wait (bounded) for the connection to come up
+    handle
+        .dial(peer_addr.clone())
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if handle.connected_peers().await.contains(&expected_peer_id) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "Timed out waiting for connection to {}",
+                expected_peer_id
+            )
+            .into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Make the peer visible to the routing table so the DHT queries can
+    // target it (best-effort; the identify exchange may lag the connection)
+    handle
+        .add_address(expected_peer_id, peer_addr)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+
+    let resolver = DarkResolver::with_dht(Arc::new(P2PDhtAdapter::new(Arc::new(handle))));
+    Ok((resolver, Some(node_task)))
+}
 /// Start a real node with P2P networking and DAG processing
 async fn run_node(node_config: NodeConfig) -> Result<(), Box<dyn std::error::Error>> {
     info!("Starting QuDAG node on port {}", node_config.network_port);
@@ -1698,8 +1803,7 @@ async fn run_node(node_config: NodeConfig) -> Result<(), Box<dyn std::error::Err
     // Create DAG instance
     let dag = Arc::new(RwLock::new(Dag::new(100))); // Max 100 concurrent operations
 
-    // Create Dark Resolver
-    let _dark_resolver = Arc::new(RwLock::new(DarkResolver::new()));
+    // Dark resolver is created below, once the P2P handle exists
 
     println!("QuDAG node starting:");
     println!("  P2P Port: {}", node_config.network_port);
@@ -1722,6 +1826,11 @@ async fn run_node(node_config: NodeConfig) -> Result<(), Box<dyn std::error::Err
         .map_err(|e| format!("Failed to start P2P node: {}", e))?;
 
     let p2p_handle = Arc::new(p2p_handle);
+
+    // Create Dark Resolver backed by the P2P DHT adapter
+    let _dark_resolver = Arc::new(RwLock::new(DarkResolver::with_dht(Arc::new(
+        P2PDhtAdapter::new(p2p_handle.clone()),
+    ))));
 
     println!("✓ QuDAG node started successfully");
     println!("  P2P networking: Active");

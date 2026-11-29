@@ -8,7 +8,7 @@ use tracing::{debug, error, info, warn};
 // Import network components
 use qudag_network::{
     p2p::{NetworkConfig as P2PNetworkConfig, P2PEvent, P2PNode, QuDagResponse},
-    DarkResolver, P2PHandle,
+    DarkResolver, P2PHandle, P2PDhtAdapter,
 };
 
 // Import DAG components
@@ -240,7 +240,13 @@ impl NodeRunner {
 
         // Initialize dark resolver if enabled
         if self.config.enable_dark_resolver {
-            self.dark_resolver = Some(Arc::new(RwLock::new(DarkResolver::new())));
+            let resolver = match self.p2p_handle.as_ref() {
+                Some(handle) => DarkResolver::with_dht(Arc::new(P2PDhtAdapter::new(Arc::new(
+                    handle.clone(),
+                )))),
+                None => DarkResolver::new(),
+            };
+            self.dark_resolver = Some(Arc::new(RwLock::new(resolver)));
         }
 
         info!("All node components initialized successfully");

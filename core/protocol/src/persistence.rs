@@ -1001,6 +1001,7 @@ mod tests {
             registered_at: 1234567890,
             expires_at: 1234567890 + 3600,
             owner_id: PeerId::random(),
+            libp2p_peer_id: vec![],
             signature: vec![9, 10, 11, 12],
             metadata: HashMap::new(),
         }

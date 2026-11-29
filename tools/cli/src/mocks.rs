@@ -6,12 +6,9 @@
 
 use crate::rpc::{
     DagStats, MemoryStats, NetworkStats, NetworkTestResult, NodeStatus, PeerInfo, RpcError,
-    RpcRequest, RpcResponse, WalletInfo,
+    RpcRequest, RpcResponse,
 };
 use anyhow::{anyhow, Result};
-use qudag_network::{NetworkAddress, PeerId};
-use qudag_protocol::{Node, NodeConfig, ProtocolState};
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -304,6 +301,12 @@ pub struct ConnectionAttempt {
     pub error: Option<String>,
 }
 
+impl Default for MockPeerManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MockPeerManager {
     /// Create new mock peer manager
     pub fn new() -> Self {
@@ -383,6 +386,12 @@ pub struct MockNetworkStats {
 pub struct NetworkStatsSnapshot {
     pub timestamp: SystemTime,
     pub stats: NetworkStats,
+}
+
+impl Default for MockNetworkStats {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MockNetworkStats {
