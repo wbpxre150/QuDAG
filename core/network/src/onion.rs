@@ -14,6 +14,8 @@ pub mod cell_events;
 pub mod cells;
 pub mod fragmenter;
 pub mod reassembler;
+pub mod circuit_builder;
+pub mod onion_directory;
 
 pub use cell_events::{CellEvent, CellExpectation, CellReceptionError, CellReceptionManager};
 pub use cells::{
@@ -29,6 +31,10 @@ pub use fragmenter::{Fragment, FragmentPlan, FragmentType, MessageFragmenter};
 pub use reassembler::{
     InsertResult, MessageReassembler, PendingMessageInfo, ReassemblerConfig, ReassemblyError,
     ReassemblyMetrics, ReassemblyState,
+};
+pub use circuit_builder::CircuitBuilder;
+pub use onion_directory::{
+    decode_onion_key, encode_onion_key, OnionDirectory, OnionDirectoryError, DEFAULT_MAX_NODES,
 };
 
 /// Error types for onion routing operations
@@ -73,6 +79,27 @@ pub enum OnionError {
     /// Too many fragments for one message
     #[error("too many fragments: {count} (max {max_count})")]
     TooManyFragments { count: u16, max_count: u16 },
+}
+
+/// Derive a 32-byte symmetric key from an ML-KEM-768 shared secret (ring HKDF-SHA256).
+///
+/// This is the single ring-HKDF key derivation used throughout the onion stack
+/// (router, circuit builder, and the inbound CREATE responder). It is NOT the
+/// zero-padding `quantum_crypto::SharedSecret::to_chacha20_key`.
+pub fn derive_symmetric_key(shared_secret: &[u8]) -> Result<[u8; 32], OnionError> {
+    use ring::hkdf;
+
+    let salt = ring::hkdf::Salt::new(hkdf::HKDF_SHA256, b"QuDAG-Onion-v1");
+    let prk = salt.extract(shared_secret);
+
+    let mut key = [0u8; 32];
+    let info = [&b"symmetric-key"[..]];
+    prk.expand(&info[..], hkdf::HKDF_SHA256)
+        .map_err(|_| OnionError::EncryptionError("Key derivation failed".into()))?
+        .fill(&mut key)
+        .map_err(|_| OnionError::EncryptionError("Key derivation failed".into()))?;
+
+    Ok(key)
 }
 
 /// Onion routing layer containing encrypted next hop information
@@ -211,12 +238,18 @@ pub struct MLKEMOnionRouter {
 impl MLKEMOnionRouter {
     /// Creates a new ML-KEM onion router
     pub async fn new() -> Result<Self, OnionError> {
+        Self::with_directory_client(Arc::new(DirectoryClient::new())).await
+    }
+
+    /// Creates a new ML-KEM onion router sharing the given live directory.
+    pub async fn with_directory_client(
+        directory_client: Arc<DirectoryClient>,
+    ) -> Result<Self, OnionError> {
         // Generate ML-KEM keypair for this node
         let (public_key, secret_key) = MlKem768::keygen()
             .map_err(|e| OnionError::MLKEMError(format!("Key generation failed: {:?}", e)))?;
 
         let circuit_manager = Arc::new(TokioMutex::new(CircuitManager::new()));
-        let directory_client = Arc::new(DirectoryClient::new());
 
         Ok(Self {
             ml_kem_secret_key: secret_key,
@@ -248,19 +281,7 @@ impl MLKEMOnionRouter {
 
     /// Derive symmetric key from ML-KEM shared secret using KDF
     fn derive_symmetric_key(&self, shared_secret: &[u8]) -> Result<[u8; 32], OnionError> {
-        use ring::hkdf;
-
-        let salt = ring::hkdf::Salt::new(hkdf::HKDF_SHA256, b"QuDAG-Onion-v1");
-        let prk = salt.extract(shared_secret);
-
-        let mut key = [0u8; 32];
-        let info = [&b"symmetric-key"[..]];
-        prk.expand(&info[..], hkdf::HKDF_SHA256)
-            .map_err(|_| OnionError::EncryptionError("Key derivation failed".into()))?
-            .fill(&mut key)
-            .map_err(|_| OnionError::EncryptionError("Key derivation failed".into()))?;
-
-        Ok(key)
+        derive_symmetric_key(shared_secret)
     }
 
     /// Encrypt data with ChaCha20-Poly1305
@@ -1061,6 +1082,8 @@ pub struct Circuit {
     pub bandwidth_used: u64,
     /// Circuit quality score
     pub quality_score: f64,
+    /// Per-hop symmetric keys (single ring-HKDF key per hop)
+    pub hop_keys: Vec<[u8; 32]>,
 }
 
 /// Circuit state
@@ -1135,6 +1158,7 @@ impl CircuitManager {
             last_activity: Instant::now(),
             bandwidth_used: 0,
             quality_score: 1.0,
+            hop_keys: vec![],
         };
 
         self.circuits.insert(circuit_id, circuit);
@@ -1159,6 +1183,41 @@ impl CircuitManager {
         circuit.state = CircuitState::Active;
         circuit.last_activity = Instant::now();
         Ok(())
+    }
+
+    /// Register a pre-built circuit, enforcing the 1/s rate limit and the
+    /// max-circuits cap. Returns the circuit id on success.
+    pub fn add_circuit(&mut self, circuit: Circuit) -> Result<u64, OnionError> {
+        let rate_limited = self
+            .last_creation
+            .is_some_and(|last| last.elapsed().as_secs_f64() < 1.0 / self.creation_rate);
+        if rate_limited {
+            return Err(OnionError::RouteError(
+                "Circuit creation rate limit exceeded".into(),
+            ));
+        }
+
+        if self.circuits.len() >= self.max_circuits {
+            self.cleanup_inactive_circuits();
+            if self.circuits.len() >= self.max_circuits {
+                return Err(OnionError::RouteError("Maximum circuits reached".into()));
+            }
+        }
+
+        let id = circuit.id;
+        self.circuits.insert(id, circuit);
+        self.last_creation = Some(Instant::now());
+        Ok(id)
+    }
+
+    /// Remove a circuit from the manager (failed build cleanup).
+    pub fn remove_circuit(&mut self, circuit_id: u64) -> Option<Circuit> {
+        self.circuits.remove(&circuit_id)
+    }
+
+    /// Mutable access to a circuit (e.g. to store established hop keys).
+    pub fn get_circuit_mut(&mut self, circuit_id: u64) -> Option<&mut Circuit> {
+        self.circuits.get_mut(&circuit_id)
     }
 
     /// Tear down a circuit
@@ -1271,9 +1330,9 @@ pub struct CircuitStats {
 /// Directory authority client for node discovery
 #[derive(Debug)]
 pub struct DirectoryClient {
-    /// Known nodes with their public keys
-    nodes: Arc<TokioMutex<HashMap<Vec<u8>, NodeInfo>>>,
-    /// Directory servers
+    /// Live directory of known nodes (source of truth).
+    live: Arc<OnionDirectory>,
+    /// Directory servers (kept for API compat; the live directory is the source of truth)
     #[allow(dead_code)]
     directory_servers: Vec<String>,
     /// Last directory update (`None` until the directory is first fetched)
@@ -1325,8 +1384,13 @@ impl Default for DirectoryClient {
 impl DirectoryClient {
     /// Create new directory client
     pub fn new() -> Self {
+        Self::with_live_directory(Arc::new(OnionDirectory::new(DEFAULT_MAX_NODES)))
+    }
+
+    /// Create a directory client backed by an existing live directory.
+    pub fn with_live_directory(live: Arc<OnionDirectory>) -> Self {
         Self {
-            nodes: Arc::new(TokioMutex::new(HashMap::new())),
+            live,
             directory_servers: vec![
                 "dir1.qudag.net:9030".to_string(),
                 "dir2.qudag.net:9030".to_string(),
@@ -1337,12 +1401,45 @@ impl DirectoryClient {
         }
     }
 
+    /// Access the live directory (the source of truth).
+    pub fn live_directory(&self) -> Arc<OnionDirectory> {
+        Arc::clone(&self.live)
+    }
+
+    /// Register a node into the live directory.
+    pub async fn register_node(
+        &self,
+        node_id: Vec<u8>,
+        public_key: KEMPublicKey,
+    ) -> Result<(), OnionDirectoryError> {
+        self.live.register_node(node_id, public_key).await
+    }
+
+    /// Remove a node from the live directory. Returns true if it was present.
+    pub async fn remove_node(&self, node_id: &[u8]) -> bool {
+        self.live.remove_node(node_id).await
+    }
+
+    /// All live nodes (never dummies; use the live directory directly).
+    pub async fn nodes(&self) -> Vec<NodeInfo> {
+        self.live.nodes().await
+    }
+
+    /// Number of live nodes.
+    pub async fn len(&self) -> usize {
+        self.live.len().await
+    }
+
+    /// Whether the directory is empty.
+    pub async fn is_empty(&self) -> bool {
+        self.live.is_empty().await
+    }
+
     /// Get public key for a node
     pub async fn get_public_key(&self, node_id: &[u8]) -> Result<KEMPublicKey, String> {
-        let nodes = self.nodes.lock().await;
-        nodes
-            .get(node_id)
-            .map(|info| info.public_key.clone())
+        self.live
+            .get_public_key(node_id)
+            .await
             .ok_or_else(|| "Node not found in directory".to_string())
     }
 
@@ -1351,11 +1448,11 @@ impl DirectoryClient {
         // Update directory if needed
         self.update_directory_if_needed().await?;
 
-        let nodes = self.nodes.lock().await;
+        let nodes = self.live.nodes().await;
 
         // Filter active nodes
-        let active_nodes: Vec<_> = nodes
-            .values()
+        let active_nodes: Vec<NodeInfo> = nodes
+            .into_iter()
             .filter(|n| n.last_seen.elapsed() < Duration::from_secs(3600))
             .filter(|n| n.flags.stable)
             .collect();
@@ -1422,18 +1519,19 @@ impl DirectoryClient {
             return Ok(());
         }
 
-        // In a real implementation, this would fetch from directory servers
-        // For now, we'll simulate with some dummy nodes
-        self.populate_dummy_nodes().await;
+        // The live directory is the source of truth. Dummy nodes are a
+        // test-only fallback, seeded only when the directory is empty.
+        if self.live.is_empty().await {
+            self.populate_dummy_nodes().await;
+        }
 
         *self.last_update.lock().await = Some(Instant::now());
         Ok(())
     }
 
-    /// Populate dummy nodes for testing
+    /// Populate dummy nodes for testing (test-only fallback; the live
+    /// directory is the source of truth and is only seeded when it is empty).
     async fn populate_dummy_nodes(&self) {
-        let mut nodes = self.nodes.lock().await;
-
         for i in 0..20 {
             let (public_key, _) = MlKem768::keygen().unwrap();
             let node_id = vec![i as u8; 32];
@@ -1454,7 +1552,7 @@ impl DirectoryClient {
                 last_seen: Instant::now(),
             };
 
-            nodes.insert(node_id, info);
+            self.live.insert_node(node_id, info).await;
         }
     }
 
@@ -1462,23 +1560,24 @@ impl DirectoryClient {
     pub async fn measure_bandwidth(&self, node_id: &[u8]) -> Result<u64, OnionError> {
         // In a real implementation, this would perform actual bandwidth testing
         // For now, return the stored bandwidth
-        let nodes = self.nodes.lock().await;
-        nodes
-            .get(node_id)
-            .map(|info| info.bandwidth)
-            .ok_or_else(|| OnionError::RouteError("Node not found".into()))
+        let node = self
+            .live
+            .get_node(node_id)
+            .await
+            .ok_or_else(|| OnionError::RouteError("Node not found".into()))?;
+        Ok(node.bandwidth)
     }
 
     /// Get load balancing weights for nodes
     pub async fn get_load_balancing_weights(&self) -> HashMap<Vec<u8>, f64> {
-        let nodes = self.nodes.lock().await;
-        let total_bandwidth: u64 = nodes.values().map(|n| n.bandwidth).sum();
+        let nodes = self.live.nodes().await;
+        let total_bandwidth: u64 = nodes.iter().map(|n| n.bandwidth).sum();
 
         nodes
-            .iter()
-            .map(|(id, info)| {
+            .into_iter()
+            .map(|info| {
                 let weight = info.bandwidth as f64 / total_bandwidth as f64;
-                (id.clone(), weight)
+                (info.id.clone(), weight)
             })
             .collect()
     }

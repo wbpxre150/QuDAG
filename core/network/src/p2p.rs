@@ -114,7 +114,10 @@ use tracing::{debug, info, warn};
 
 use crate::dht_validation::{ValidationConfig, ValidatingRecordStore};
 use crate::routing::Router;
-use crate::onion::{Cell, CellReceptionManager};
+use crate::onion::{
+    encode_onion_key, decode_onion_key, Cell, CellCommand, CellReceptionManager, CircuitBuilder,
+    CircuitManager, DirectoryClient, MLKEMOnionRouter,
+};
 // Optimization features disabled for initial release
 // use crate::optimized::message_chunking::{MessageChunker, ChunkerConfig, ChunkedMessage};
 use crate::types::{MessagePriority, NetworkMessage};
@@ -208,6 +211,9 @@ pub enum QuDagRequest {
     },
     /// Onion routing cell carried over the request-response protocol (Phase 3a)
     OnionMessage(Vec<u8>),
+    /// Onion key exchange payload (Phase 3b):
+    /// `[4-byte BE node id length][node id bytes][4-byte BE key length][ML-KEM public key]`.
+    OnionKey(Vec<u8>),
 }
 
 impl QuDagRequest {
@@ -216,6 +222,7 @@ impl QuDagRequest {
         match self {
             QuDagRequest::Message { request_id, .. } => request_id.clone(),
             QuDagRequest::OnionMessage(_) => format!("onion:{}", uuid::Uuid::new_v4()),
+            QuDagRequest::OnionKey(_) => format!("onionkey:{}", uuid::Uuid::new_v4()),
         }
     }
 
@@ -224,6 +231,7 @@ impl QuDagRequest {
         match self {
             QuDagRequest::Message { payload, .. } => payload,
             QuDagRequest::OnionMessage(payload) => payload,
+            QuDagRequest::OnionKey(payload) => payload,
         }
     }
 }
@@ -331,8 +339,21 @@ pub enum P2PCommand {
         key: Vec<u8>,
         response: DhtPutResponse,
     },
+    /// Build a circuit over onion cells via the live directory (Phase 3b)
+    BuildOnionCircuit {
+        hops: usize,
+        response: oneshot::Sender<Result<u64, Box<dyn Error + Send + Sync>>>,
+    },
+    /// List the node ids currently in the live onion directory (Phase 3b)
+    GetDirectoryNodes {
+        response: oneshot::Sender<Vec<Vec<u8>>>,
+    },
+    /// Get the hop ids of a built circuit (Phase 3b)
+    GetCircuitHops {
+        circuit_id: u64,
+        response: oneshot::Sender<Result<Vec<Vec<u8>>, String>>,
+    },
 }
-
 /// Events emitted by the P2P network
 #[derive(Debug)]
 pub enum P2PEvent {
@@ -397,6 +418,15 @@ pub struct P2PNode {
     config: NetworkConfig,
     /// Shared cell reception manager for onion cells
     cell_reception: Arc<CellReceptionManager>,
+    /// Live onion directory (shared by the router, the circuit builder and the
+    /// OnionKey exchange)
+    directory: Arc<DirectoryClient>,
+    /// Circuit manager for onion circuit bookkeeping (shared with the builder)
+    circuit_manager: Arc<tokio::sync::Mutex<CircuitManager>>,
+    /// ML-KEM onion router (owns the node's ML-KEM-768 keypair)
+    onion_router: MLKEMOnionRouter,
+    /// Client-side circuit builder (owns cell waits; sends via the handle)
+    circuit_builder: Arc<CircuitBuilder>,
     // Message chunker for large messages (disabled for initial release)
     // message_chunker: MessageChunker,
 }
@@ -433,6 +463,47 @@ impl P2PHandle {
             })
             .map_err(|_| "P2P node offline")?;
         rx.await.map_err(|_| "Command failed")?
+    }
+
+    /// Build a circuit over onion cells via the live directory (Phase 3b).
+    pub async fn build_onion_circuit(
+        &self,
+        hops: usize,
+    ) -> Result<u64, Box<dyn Error + Send + Sync>> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(P2PCommand::BuildOnionCircuit {
+                hops,
+                response: tx,
+            })
+            .map_err(|_| "P2P node offline")?;
+        rx.await.map_err(|_| "Command failed")?
+    }
+
+    /// Node ids currently in the live onion directory (Phase 3b).
+    pub async fn directory_node_ids(&self) -> Result<Vec<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(P2PCommand::GetDirectoryNodes { response: tx })
+            .map_err(|_| "P2P node offline")?;
+        let nodes = rx.await.map_err(|_| "Command failed")?;
+        Ok(nodes)
+    }
+
+    /// Hop ids of a built circuit (Phase 3b).
+    pub async fn circuit_hops(
+        &self,
+        circuit_id: u64,
+    ) -> Result<Vec<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(P2PCommand::GetCircuitHops {
+                circuit_id,
+                response: tx,
+            })
+            .map_err(|_| "P2P node offline")?;
+        let hops = rx.await.map_err(|_| "Command failed")?;
+        hops.map_err(Box::<dyn Error + Send + Sync>::from)
     }
     /// Subscribe to a gossipsub topic
     pub async fn subscribe(&self, topic: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -715,7 +786,11 @@ impl P2PNode {
         } else {
             None
         };
-        // Create the shared cell reception manager for onion cells
+        // Create the shared live onion directory and cell reception manager
+        let directory = Arc::new(DirectoryClient::new());
+        let circuit_manager = Arc::new(tokio::sync::Mutex::new(CircuitManager::new()));
+        let onion_router =
+            MLKEMOnionRouter::with_directory_client(Arc::clone(&directory)).await?;
         let cell_reception = Arc::new(CellReceptionManager::new());
 
         // Create the handle
@@ -724,6 +799,14 @@ impl P2PNode {
             event_rx: Arc::new(Mutex::new(event_rx)),
             cell_reception: Arc::clone(&cell_reception),
         };
+
+        // Circuit builder shares the directory, circuit manager and handle
+        let circuit_builder = Arc::new(CircuitBuilder::with_default_timeout(
+            Arc::clone(&directory),
+            Arc::clone(&circuit_manager),
+            handle.clone(),
+            Arc::clone(&cell_reception),
+        ));
 
         // Initialize message chunker (disabled for initial release)
         // let chunker_config = ChunkerConfig {
@@ -748,6 +831,10 @@ impl P2PNode {
             metrics,
             config,
             cell_reception,
+            directory,
+            circuit_manager,
+            onion_router,
+            circuit_builder,
             // message_chunker,
         };
 
@@ -832,6 +919,17 @@ impl P2PNode {
         Ok(())
     }
 
+    /// Fire-and-forget OnionKey exchange: send our ML-KEM-768 public key to a peer.
+    /// The peer registers us in its live directory on receipt.
+    fn send_onion_key_to(&mut self, peer_id: LibP2PPeerId) {
+        let public_key = self.onion_router.get_public_key().as_bytes().to_vec();
+        let node_id = self.local_peer_id.to_bytes();
+        let payload = encode_onion_key(&node_id, &public_key);
+        self.swarm
+            .behaviour_mut()
+            .request_response
+            .send_request(&peer_id, QuDagRequest::OnionKey(payload));
+    }
     /// Handle swarm events
     async fn handle_swarm_event(
         &mut self,
@@ -855,6 +953,10 @@ impl P2PNode {
                 );
                 self.connected_peers.insert(peer_id);
                 self.event_tx.send(P2PEvent::PeerConnected(peer_id))?;
+
+                // Onion key exchange: announce our ML-KEM-768 public key so
+                // the peer can register us in its live directory.
+                self.send_onion_key_to(peer_id);
 
                 // Update router
                 if let Ok(socket_addr) = endpoint.get_remote_address().to_string().parse() {
@@ -1212,10 +1314,16 @@ impl P2PNode {
                 } => {
                     match request {
                         QuDagRequest::OnionMessage(bytes) => {
-                            // Decode the onion cell; a cell is exactly CELL_SIZE bytes.
+                            // Decode onion cell; a cell is exactly CELL_SIZE bytes.
                             match Cell::decode(&bytes) {
                                 Ok(cell) => {
                                     self.cell_reception.notify_cell_received(cell.clone()).await;
+                                    // Inbound CREATE cells are answered with CREATED.
+                                    if cell.command == CellCommand::Create {
+                                        if let Err(e) = self.handle_create_cell(peer, &cell).await {
+                                            warn!("CREATE cell handling failed from {}: {}", peer, e);
+                                        }
+                                    }
                                     self.event_tx.send(P2PEvent::OnionMessageReceived {
                                         peer_id: peer,
                                         cell,
@@ -1227,6 +1335,29 @@ impl P2PNode {
                             }
 
                             // Protocol-level ack; relay semantics are handled above.
+                            let response = QuDagResponse::Success(vec![]);
+                            self.swarm
+                                .behaviour_mut()
+                                .request_response
+                                .send_response(channel, response)
+                                .map_err(|_| "Failed to send response")?;
+                        }
+                        QuDagRequest::OnionKey(bytes) => {
+                            // Live onion directory feed: decode the sender's
+                            // node id + ML-KEM public key and register it.
+                            match decode_onion_key(&bytes) {
+                                Ok((node_id, public_key)) => {
+                                    if let Err(e) = self.directory.register_node(node_id, public_key).await {
+                                        // Full directory is a soft failure: log and ack.
+                                        warn!("OnionKey registration failed: {}", e);
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("Dropping malformed OnionKey from {}: {}", peer, e);
+                                }
+                            }
+
+                            // Ack with Success.
                             let response = QuDagResponse::Success(vec![]);
                             self.swarm
                                 .behaviour_mut()
@@ -1295,6 +1426,51 @@ impl P2PNode {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Answer an inbound CREATE cell with a CREATED cell (ML-KEM encapsulation).
+    ///
+    /// The responder encapsulates to the client's ML-KEM public key and sends
+    /// the ciphertext back; the client decapsulates it and derives the shared
+    /// symmetric key (same ring-HKDF derivation). No per-circuit state is kept
+    /// here in Phase 3b — relay-side state lands in Phase 3c.
+    async fn handle_create_cell(&mut self, peer_id: LibP2PPeerId, cell: &Cell) -> Result<(), String> {
+        use crate::onion::cells::CreatePayload;
+        use crate::onion::cells::CreatedPayload;
+        use qudag_crypto::kem::PublicKey as MlKemPublicKey;
+        use qudag_crypto::ml_kem::MlKem768;
+
+        let create_payload: CreatePayload = cell
+            .decode_payload()
+            .map_err(|e| format!("Failed to decode CREATE payload: {e}"))?;
+
+        let public_key = MlKemPublicKey::from_bytes(&create_payload.mlkem_public_key)
+            .map_err(|e| format!("Invalid ML-KEM public key: {e}"))?;
+
+        let (ciphertext, shared_secret) = MlKem768::encapsulate(&public_key)
+            .map_err(|e| format!("Encapsulation failed: {e}"))?;
+
+        // Derive the symmetric key the client will derive (same ring-HKDF).
+        let _ = crate::onion::derive_symmetric_key(shared_secret.as_bytes())
+            .map_err(|e| format!("Key derivation failed: {e}"))?;
+
+        let created_payload = CreatedPayload {
+            mlkem_ciphertext: ciphertext.as_bytes().to_vec(),
+            handshake_data: vec![],
+        };
+
+        let created_cell = Cell::from_payload(
+            cell.circuit_id,
+            CellCommand::Created,
+            &created_payload,
+        )
+        .map_err(|e| format!("Failed to create CREATED cell: {e}"))?;
+
+        self.send_onion_cell_internal(peer_id, created_cell)
+            .await
+            .map_err(|e| format!("Failed to send CREATED cell: {e}"))?;
+
         Ok(())
     }
 
@@ -1372,6 +1548,31 @@ impl P2PNode {
             }
             P2PCommand::DhtRemove { key, response } => {
                 let result = self.dht_remove_internal(key).await;
+                let _ = response.send(result);
+            }
+            P2PCommand::BuildOnionCircuit { hops, response } => {
+                // Build off the event-loop path: the build awaits the CREATED
+                // cell, which is delivered by the event loop itself.
+                let builder = self.circuit_builder.clone();
+                tokio::spawn(async move {
+                    let result = builder.build_circuit(hops).await;
+                    let _ = response.send(result.map_err(|e| {
+                        Box::<dyn Error + Send + Sync>::from(e.to_string())
+                    }));
+                });
+            }
+            P2PCommand::GetDirectoryNodes { response } => {
+                let nodes: Vec<Vec<u8>> = self.directory.nodes().await.into_iter().map(|n| n.id).collect();
+                let _ = response.send(nodes);
+            }
+            P2PCommand::GetCircuitHops { circuit_id, response } => {
+                let result = {
+                    let manager = self.circuit_manager.lock().await;
+                    match manager.get_circuit(circuit_id) {
+                        Some(circuit) => Ok(circuit.hops.clone()),
+                        None => Err(format!("Circuit {circuit_id} not found")),
+                    }
+                };
                 let _ = response.send(result);
             }
         }
