@@ -796,6 +796,11 @@ impl DarkResolver {
     /// removal proceeds. Removal is expressed as an owner-signed tombstone
     /// record (see [`DarkDomainRemovalRecord`]) written to the DHT under the
     /// same key; the local cache is then cleared.
+    ///
+    /// Limitation: libp2p-kad's `remove_record` is a **local** operation, so
+    /// the peer-index record persists on remote replicas until its TTL
+    /// expires. A future peer-index TTL republish (or an index tombstone) is
+    /// the follow-up; this is documented in `docs/p2p-consolidation-v2.md`.
     pub fn remove_domain(
         &self,
         domain: &str,

@@ -70,3 +70,18 @@ client swarm keeps an ephemeral identity. `relay::Status::Enable` plus an
 explicit external address make the relay advertisement real; the client swarm
 publishes its own relay multiaddr into the DHT so peers can find relays without
 a privileged relay set.
+
+## Known limitations (documented, not fixed here)
+
+- `.dark` removal writes an owner-signed tombstone for the domain record, but
+  the per-PeerId index record is removed only locally: libp2p-kad's
+  `remove_record` does not propagate, so remote replicas keep the index until
+  its TTL expires. A future peer-index TTL republish (or an index tombstone) is
+  the follow-up.
+- The relay service advertises `RelaySwarmConfig::advertise_host` (CLI
+  `--advertise-host`, default `127.0.0.1`). Set it to the node's reachable
+  address for LAN/WAN deployments; the default is only correct for local
+  testnets.
+- Bootstrap responses are ML-DSA-signed, pinned-key verified and rejected when
+  stale (age > `ttl_seconds`) or future-dated. TLS is still optional; the
+  signature is the trust anchor.

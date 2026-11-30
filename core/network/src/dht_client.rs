@@ -23,8 +23,23 @@ impl P2PDhtAdapter {
     }
 }
 
+
+/// `block_in_place` panics on a current-thread runtime, so detect the flavour
+/// and return a proper error instead of taking the process down.
+fn require_multi_thread_runtime() -> Result<(), DarkResolverError> {
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::CurrentThread
+    {
+        return Err(DarkResolverError::DhtError(
+            "P2PDhtAdapter requires a multi-thread tokio runtime (current-thread runtime cannot block_in_place)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl DhtClient for P2PDhtAdapter {
     fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DarkResolverError> {
+        require_multi_thread_runtime()?;
         // Use the tokio runtime to execute the async operation in a sync context
         let handle = self.p2p_handle.clone();
         let key = key.to_vec();
@@ -41,6 +56,7 @@ impl DhtClient for P2PDhtAdapter {
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DarkResolverError> {
+        require_multi_thread_runtime()?;
         // Use the tokio runtime to execute the async operation in a sync context
         let handle = self.p2p_handle.clone();
         let key = key.to_vec();
@@ -56,6 +72,7 @@ impl DhtClient for P2PDhtAdapter {
     }
 
     fn remove(&self, key: &[u8]) -> Result<(), DarkResolverError> {
+        require_multi_thread_runtime()?;
         // Use the tokio runtime to execute the async operation in a sync context
         let handle = self.p2p_handle.clone();
         let key = key.to_vec();

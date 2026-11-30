@@ -252,6 +252,34 @@ impl BootstrapClient {
             }
         })?;
 
+        // Replay freshness: a signed response is still only valid within its
+        // own TTL window. Reject stale responses and responses from the future
+        // (which would otherwise let an attacker keep a captured response alive
+        // indefinitely over plaintext HTTP).
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if parsed.timestamp > now.saturating_add(60) {
+            return Err(BootstrapError::SignatureVerificationFailed {
+                server: server.to_string(),
+                message: format!(
+                    "bootstrap response timestamp {} is in the future (now {})",
+                    parsed.timestamp, now
+                ),
+            });
+        }
+        let age = now.saturating_sub(parsed.timestamp);
+        if age > parsed.ttl_seconds {
+            return Err(BootstrapError::SignatureVerificationFailed {
+                server: server.to_string(),
+                message: format!(
+                    "bootstrap response is stale: age {}s exceeds ttl {}s",
+                    age, parsed.ttl_seconds
+                ),
+            });
+        }
+
         // Collect peer multiaddrs: advertised peers + server's own addrs
         let mut peers = Vec::with_capacity(parsed.bootstrap_peers.len() + parsed.server_multiaddrs.len());
         for addr_str in parsed.bootstrap_peers.iter().chain(parsed.server_multiaddrs.iter()) {

@@ -186,3 +186,59 @@ async fn test_fails_closed_when_all_servers_unreachable() {
     let (mut node, _handle) = P2PNode::new(fail_open_config).await.unwrap();
     node.start().await.expect("fail-open start must succeed");
 }
+
+#[tokio::test]
+async fn test_stale_bootstrap_response_rejected() {
+    let mut rng = rand::thread_rng();
+    let keypair = MlDsaKeyPair::generate(&mut rng).unwrap();
+    let pinned_pk = keypair.public_key().to_vec();
+
+    // A correctly signed response whose timestamp is far outside its own TTL:
+    // over plaintext HTTP an attacker could otherwise replay it forever.
+    let canonical = CanonicalBootstrapFields {
+        bootstrap_peers: vec![],
+        server_multiaddrs: vec![
+            "/ip4/127.0.0.1/tcp/18083/p2p/12D3KooWNqj3MG3FPKRzvH8H2ZeX1njBPRvdypJbqqqFdK9SNw99"
+                .to_string(),
+        ],
+        peer_count_available: 0,
+        server_peer_id: "12D3KooWNqj3MG3FPKRzvH8H2ZeX1njBPRvdypJbqqqFdK9SNw99".to_string(),
+        timestamp: 1_700_000_000,
+        ttl_seconds: 300,
+        bootstrap_mode: true,
+    };
+    let signature = sign_canonical_fields(&keypair, &canonical).unwrap();
+
+    let body = serde_json::json!({
+        "bootstrap_peers": canonical.bootstrap_peers,
+        "server_multiaddrs": canonical.server_multiaddrs,
+        "peer_count_available": canonical.peer_count_available,
+        "server_peer_id": canonical.server_peer_id,
+        "timestamp": canonical.timestamp,
+        "ttl_seconds": canonical.ttl_seconds,
+        "bootstrap_mode": canonical.bootstrap_mode,
+        "signing_public_key": hex::encode(keypair.public_key()),
+        "signature": hex::encode(signature),
+    });
+
+    let app = axum::Router::new().route(
+        "/bootstrap",
+        axum::routing::get(move || async move { axum::response::Json(body.clone()) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client =
+        BootstrapClient::new(vec![format!("http://{}", addr)], vec![pinned_pk], Duration::from_secs(10))
+            .unwrap();
+
+    let err = client.get_bootstrap_peers(3).await.unwrap_err();
+    assert!(
+        err.to_string().contains("stale"),
+        "expected a stale-response rejection, got: {}",
+        err
+    );
+}

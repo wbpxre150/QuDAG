@@ -162,29 +162,6 @@ type DhtPutResponse = oneshot::Sender<Result<(), Box<dyn Error + Send + Sync>>>;
 /// Response channel for a DHT get query
 type DhtGetResponse = oneshot::Sender<Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>>>;
 
-/// DHT debug instrumentation (behind `QUDAG_DHT_DEBUG=1`).
-///
-/// Logs the put/get query id and result, and the routing-table peer count at
-/// query time, to diagnose completion semantics. Temporary: keep until the
-/// criterion-10 root cause is confirmed and the instrumentation is no longer
-/// needed for diagnosis.
-fn dht_debug_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("QUDAG_DHT_DEBUG")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-    })
-}
-
-/// Count of routing-table peers (sum of non-empty k-bucket entries).
-fn dht_routing_table_size(swarm: &mut libp2p::Swarm<NetworkBehaviourImpl>) -> usize {
-    let mut count = 0usize;
-    for bucket in swarm.behaviour_mut().kademlia.kbuckets() {
-        count += bucket.num_entries();
-    }
-    count
-}
 /// Configuration for the P2P network node
 #[derive(Debug, Clone)]
 pub struct NetworkConfig {
@@ -551,6 +528,9 @@ pub struct P2PNode {
     pending_app_responses: HashMap<u64, request_response::ResponseChannel<QuDagResponse>>,
     /// Forwarder channel sender (spawned tasks forward app answers here)
     app_response_forwarder_tx: mpsc::UnboundedSender<(u64, QuDagResponse)>,
+    /// Reaps pending inbound-response entries whose app-side wait timed out.
+    app_response_reap_tx: mpsc::UnboundedSender<u64>,
+    app_response_reap_rx: mpsc::UnboundedReceiver<u64>,
     /// Receiver of the forwarded app-layer answers
     app_response_forwarder_rx: mpsc::UnboundedReceiver<(u64, QuDagResponse)>,
     /// Monotonic id for the pending app-response map
@@ -970,6 +950,7 @@ impl P2PNode {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (app_response_forwarder_tx, app_response_forwarder_rx) = mpsc::unbounded_channel();
+        let (app_response_reap_tx, app_response_reap_rx) = mpsc::unbounded_channel();
         let (router_tx, _) = mpsc::channel(1024);
         let router = Router::new(router_tx);
 
@@ -1052,6 +1033,8 @@ impl P2PNode {
             cell_task_permits,
             pending_app_responses: HashMap::new(),
             app_response_forwarder_tx,
+            app_response_reap_tx,
+            app_response_reap_rx,
             app_response_forwarder_rx,
             next_app_response_id: 0,
             active_reservations: HashMap::new(),
@@ -1151,6 +1134,13 @@ impl P2PNode {
                     } else {
                         // Command channel closed, exit loop
                         break;
+                    }
+                }
+                reaped = self.app_response_reap_rx.recv() => {
+                    // The app never answered within the bounded window; drop
+                    // the pending entry so it cannot leak.
+                    if let Some(id) = reaped {
+                        self.pending_app_responses.remove(&id);
                     }
                 }
                 app_response = self.app_response_forwarder_rx.recv() => {
@@ -1378,9 +1368,6 @@ impl P2PNode {
                 ..
             } => {
                 // Handle DHT put query result
-                if dht_debug_enabled() {
-                    info!("DHT put result: query_id={:?} result={:?}", id, result);
-                }
                 if let Some(response_tx) = self.pending_dht_puts.remove(&id) {
                     match result {
                         Ok(_) => {
@@ -1400,9 +1387,6 @@ impl P2PNode {
                 ..
             } => {
                 // Handle DHT get query result
-                if dht_debug_enabled() {
-                    info!("DHT get result: query_id={:?} result={:?}", id, result);
-                }
                 if let Some(response_tx) = self.pending_dht_gets.remove(&id) {
                     match result {
                         Ok(kad::GetRecordOk::FoundRecord(peer_record)) => {
@@ -1854,9 +1838,22 @@ impl P2PNode {
                             self.next_app_response_id += 1;
                             self.pending_app_responses.insert(id, channel);
                             let forwarder_tx = self.app_response_forwarder_tx.clone();
+                            // Bounded wait: if the application never answers,
+                            // drop the pending entry instead of leaking it.
+                            let reap_tx = self.app_response_reap_tx.clone();
                             tokio::spawn(async move {
-                                if let Ok(response) = event_rx.await {
-                                    let _ = forwarder_tx.send((id, response));
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(30),
+                                    event_rx,
+                                )
+                                .await
+                                {
+                                    Ok(Ok(response)) => {
+                                        let _ = forwarder_tx.send((id, response));
+                                    }
+                                    Ok(Err(_)) | Err(_) => {
+                                        let _ = reap_tx.send(id);
+                                    }
                                 }
                             });
                             self.event_tx.send(P2PEvent::RequestReceived {
@@ -2319,15 +2316,6 @@ impl P2PNode {
     ) {
         let record = kad::Record::new(key, value);
 
-        if dht_debug_enabled() {
-            let routing_table_size = dht_routing_table_size(&mut self.swarm);
-            info!(
-                "DHT put: record_key={:?} value_len={} routing_table_size={}",
-                record.key,
-                record.value.len(),
-                routing_table_size
-            );
-        }
 
         match self
             .swarm
@@ -2336,9 +2324,6 @@ impl P2PNode {
             .put_record(record, kad::Quorum::One)
         {
             Ok(query_id) => {
-                if dht_debug_enabled() {
-                    info!("DHT put query started: query_id={:?}", query_id);
-                }
                 // Store the response channel to send the result when the query completes
                 self.pending_dht_puts.insert(query_id, response_tx);
             }
@@ -2359,13 +2344,6 @@ impl P2PNode {
     ) {
         let record_key = kad::RecordKey::new(&key);
 
-        if dht_debug_enabled() {
-            let routing_table_size = dht_routing_table_size(&mut self.swarm);
-            info!(
-                "DHT get: record_key={:?} routing_table_size={}",
-                key, routing_table_size
-            );
-        }
 
         let query_id = self
             .swarm
@@ -2373,9 +2351,6 @@ impl P2PNode {
             .kademlia
             .get_record(record_key);
 
-        if dht_debug_enabled() {
-            info!("DHT get query started: query_id={:?}", query_id);
-        }
 
         // Store the response channel to send the result when the query completes
         self.pending_dht_gets.insert(query_id, response_tx);

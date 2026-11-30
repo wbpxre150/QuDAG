@@ -181,11 +181,15 @@ pub struct RelaySwarmState {
 /// Relay service: one per node, on its own thread + runtime.
 pub struct RelayService {
     local_peer_id: LibP2PPeerId,
-    keypair: Keypair,
+    /// Held only until `start()` hands a clone to the relay thread; taken and
+    /// dropped afterwards so no extra copy of the key outlives startup.
+    keypair: Option<Keypair>,
     config: RelaySwarmConfig,
     thread: Option<JoinHandle<()>>,
     /// Shared observable state of the relay swarm
     state: Arc<Mutex<RelaySwarmState>>,
+    /// Set by `stop()`; the relay loop exits on its next tick.
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RelayService {
@@ -196,10 +200,11 @@ impl RelayService {
         let state = Arc::new(Mutex::new(RelaySwarmState::default()));
         Ok(Self {
             local_peer_id,
-            keypair,
+            keypair: Some(keypair),
             config,
             thread: None,
             state,
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -275,9 +280,13 @@ impl RelayService {
             return Ok(());
         }
         let peer_id = self.local_peer_id;
-        let keypair = self.keypair.clone();
+        let keypair = self
+            .keypair
+            .take()
+            .ok_or("relay service already started and its keypair consumed")?;
         let port = self.config.relay_port;
         let advertise_host = self.config.advertise_host;
+        let shutdown = Arc::clone(&self.shutdown);
         let state = Arc::clone(&self.state);
         let handle = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -290,11 +299,30 @@ impl RelayService {
                 keypair,
                 port,
                 advertise_host,
+                shutdown,
                 state,
             ));
         });
         self.thread = Some(handle);
         Ok(())
+    }
+
+    /// Stop the relay swarm and release its thread and port.
+    ///
+    /// Signals the loop to exit, then joins the thread. Safe to call when the
+    /// service was never started.
+    pub fn stop(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RelayService {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -304,6 +332,7 @@ async fn relay_swarm_loop(
     keypair: Keypair,
     port: u16,
     advertise_host: std::net::Ipv4Addr,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
     state: Arc<Mutex<RelaySwarmState>>,
 ) {
     let noise = match noise::Config::new(&keypair) {
@@ -359,7 +388,20 @@ async fn relay_swarm_loop(
     // relay status — the advertisement must not depend on autonat confirmation
     // (that is exactly why the old relay was inert).
     let mut ready = false;
-    while let Some(event) = swarm.next().await {
+    loop {
+        let event = tokio::select! {
+            maybe_event = swarm.next() => match maybe_event {
+                Some(event) => event,
+                None => break,
+            },
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                    info!("relay swarm shutting down on request");
+                    break;
+                }
+                continue;
+            }
+        };
         match event {
                 SwarmEvent::NewListenAddr { address, .. } => {
                     if !ready {
