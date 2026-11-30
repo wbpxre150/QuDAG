@@ -2,7 +2,6 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use libp2p::kad::{Record, RecordKey};
 use libp2p::kad::store::{MemoryStore, RecordStore};
@@ -75,10 +74,7 @@ fn hex8(key: &[u8]) -> String {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    crate::dark_resolver::unix_now_secs()
 }
 
 impl RecordValidator {
@@ -103,6 +99,14 @@ impl RecordValidator {
         let parsed = parse_dark_prefixed(&record.value)
             .ok_or_else(|| ValidationError::DeserializationError("dark domain record".into()))?;
 
+        // (a) key parity: the record key must be the single shared derivation
+        // of the record's domain (the same derivation the resolver write and
+        // read paths use), so a record cannot be planted under a foreign key.
+        let derived_key = RecordKey::new(&DarkResolver::domain_to_dht_key(&parsed.domain));
+        if record.key != derived_key {
+            return Err(ValidationError::DomainKeyMismatch);
+        }
+
         // (c) ML-DSA signature verification
         parsed.verify_signature().map_err(|e| {
             self.metrics.signature_failures.fetch_add(1, Ordering::Relaxed);
@@ -118,14 +122,17 @@ impl RecordValidator {
             });
         }
 
-        // (e) exclusive ownership: existing record under the same key must share the owner key
+        // (e) exclusive ownership: existing record under the same key must share the owner key.
+        // A stored tombstone counts as owned by its signer (a removed key stays
+        // locked to the removal signer until TTL, so it cannot be claimed by a
+        // third party).
         if let Some(existing_cow) = inner.get(&record.key) {
             let existing = existing_cow.into_owned();
-            if let Some(existing_dark) = parse_dark_prefixed(&existing.value) {
-                if existing_dark.signing_public_key != parsed.signing_public_key {
+            if let Some(existing_owner) = extract_owner_key(&existing.value) {
+                if existing_owner != parsed.signing_public_key {
                     self.metrics.ownership_conflicts.fetch_add(1, Ordering::Relaxed);
                     return Err(ValidationError::DomainOwnershipConflict {
-                        existing_key: hex8(&existing_dark.signing_public_key),
+                        existing_key: hex8(&existing_owner),
                         new_key: hex8(&parsed.signing_public_key),
                     });
                 }

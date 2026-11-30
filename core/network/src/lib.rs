@@ -22,6 +22,7 @@ pub mod onion;
 // Optimization features disabled for initial release
 // pub mod optimized;
 pub mod p2p;
+pub mod rate_limit;
 pub mod relay_service;
 pub mod peer;
 pub mod quantum_crypto;
@@ -64,6 +65,7 @@ pub use p2p::{
     NetworkConfig as P2PNetworkConfig, P2PCommand, P2PEvent, P2PHandle, P2PNode, QuDagRequest,
     QuDagResponse,
 };
+pub use rate_limit::PerPeerPutRateLimiter;
 pub use relay_service::{RelayService, RelaySwarmConfig, RelaySwarmState, DEFAULT_RELAY_PORT};
 pub use quantum_crypto::{
     MlKemCiphertext, MlKemPublicKey, MlKemSecretKey, MlKemSecurityLevel, QuantumKeyExchange,

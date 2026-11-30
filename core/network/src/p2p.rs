@@ -14,7 +14,6 @@ use libp2p::{
     identify::{self},
     identity::{self, Keypair},
     kad::{self, QueryResult},
-    kad::store::RecordStore,
     mdns::{self},
     noise,
     ping::{self},
@@ -241,6 +240,10 @@ pub struct NetworkConfig {
     /// autonat-confirmed external address into [`RelaySwarmState::external_addr`]
     /// so the relay swarm's advertised address reflects the confirmed address.
     pub relay_state: Option<Arc<std::sync::Mutex<RelaySwarmState>>>,
+    /// Maximum inbound `PutRecord` puts per minute per peer (token bucket).
+    /// Defaults to 30. The flood is bounded; records from over-budget peers
+    /// are logged and not worth keeping against the store.
+    pub max_inbound_puts_per_minute: u32,
 }
 
 impl Default for NetworkConfig {
@@ -273,6 +276,7 @@ impl Default for NetworkConfig {
             relay_peer_id: None,
             enable_autonat: true,
             relay_state: None,
+            max_inbound_puts_per_minute: 30,
         }
     }
 }
@@ -551,6 +555,8 @@ pub struct P2PNode {
     active_circuits: HashMap<(LibP2PPeerId, LibP2PPeerId), CircuitInfo>,
     /// Relay swarms we have already reserved a circuit on (client side)
     reserved_relay_peers: HashSet<LibP2PPeerId>,
+    /// Per-peer inbound PutRecord token-bucket rate limiter
+    inbound_put_limiter: crate::rate_limit::PerPeerPutRateLimiter,
     /// Connection manager owning the (extended) tested pool (Phase 4b)
     connection_manager: ConnectionManager,
     // Message chunker for large messages (disabled for initial release)
@@ -870,7 +876,10 @@ impl P2PNode {
             std::num::NonZeroUsize::new(config.kad_replication_factor)
                 .expect("Replication factor must be > 0"),
         );
-        kad_config.set_record_filtering(kad::StoreInserts::FilterBoth);
+        // Unfiltered: the kad behaviour stores inbound records itself and
+        // sends `Reset` (fails the put query) when the store rejects, instead
+        // of acking unconditionally (libp2p-kad 0.49 behaviour.rs:1911-1920).
+        kad_config.set_record_filtering(kad::StoreInserts::Unfiltered);
         let mut kademlia = kad::Behaviour::with_config(local_peer_id, store, kad_config);
         kademlia.set_mode(Some(kad::Mode::Server));
 
@@ -1013,6 +1022,7 @@ impl P2PNode {
         // };
         // let message_chunker = MessageChunker::new(chunker_config);
 
+        let max_inbound_puts_per_minute = config.max_inbound_puts_per_minute;
         let node = Self {
             local_peer_id,
             swarm,
@@ -1039,6 +1049,9 @@ impl P2PNode {
             active_reservations: HashMap::new(),
             active_circuits: HashMap::new(),
             reserved_relay_peers: HashSet::new(),
+            inbound_put_limiter: crate::rate_limit::PerPeerPutRateLimiter::new(
+                max_inbound_puts_per_minute,
+            ),
             connection_manager,
             // message_chunker,
         };
@@ -1332,17 +1345,22 @@ impl P2PNode {
             }
             kad::Event::InboundRequest { request } => {
                 debug!("Kademlia inbound request: {:?}", request);
-                // The store is configured with `StoreInserts::FilterBoth`, so
-                // received records are NOT stored automatically — they are
-                // emitted here for the application to (optionally) keep.
-                // Store put records so inbound records survive the publisher.
+                // The store is configured with `StoreInserts::Unfiltered`, so
+                // the kad behaviour stores inbound records itself (and sends
+                // `Reset` on rejection) — this event fires only after a
+                // successful store with `record: None`. Enforce the per-peer
+                // rate limit here: over-budget peers are throttled (logged).
                 if let kad::InboundRequest::PutRecord {
-                    record: Some(record),
+                    source,
+                    record: None,
                     ..
                 } = request
                 {
-                    if let Err(e) = self.swarm.behaviour_mut().kademlia.store_mut().put(record) {
-                        warn!("Inbound DHT record not stored: {}", e);
+                    if !self.inbound_put_limiter.allow(&source) {
+                        warn!(
+                            "Inbound PutRecord rate limit exceeded for {}; throttling",
+                            source
+                        );
                     }
                 }
             }

@@ -60,7 +60,7 @@ impl Default for ValidationConfig {
         Self {
             enabled: true,
             validate_dark_addresses: true,
-            reject_unknown_types: false,
+            reject_unknown_types: true,
             max_record_size: 10_000,
             strict_mode: true,
         }
@@ -180,7 +180,7 @@ impl RecordStore for ValidatingRecordStore {
             Err(e) => {
                 self.metrics.record_failure(e.category());
                 if self.config.strict_mode {
-                    warn!("Rejecting DHT record due to validation failure: {}", e);
+                    warn!("Rejecting DHT record [{}]: {}", e.category(), e);
                     Err(map_validation_error(&e))
                 } else {
                     warn!("DHT record validation failed (permissive mode): {}", e);

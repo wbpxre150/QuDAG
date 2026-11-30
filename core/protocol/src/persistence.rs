@@ -993,6 +993,7 @@ mod tests {
         use std::collections::HashMap;
 
         DarkDomainRecord {
+            domain: "test.dark".to_string(),
             signing_public_key: vec![1, 2, 3, 4],
             encryption_public_key: vec![5, 6, 7, 8],
             addresses: vec![NetworkAddress::new([127, 0, 0, 1], 8080)],

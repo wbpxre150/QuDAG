@@ -15,6 +15,25 @@ use crate::dht_validation::{DARK_DOMAIN_RECORD_PREFIX, PEER_ID_INDEX_RECORD_PREF
 use crate::types::NetworkAddress;
 use crate::types::PeerId;
 
+/// Return the current Unix epoch seconds, treating a pre-epoch clock as epoch
+/// (0) and warning once per process.
+///
+/// A clock that reads before the Unix epoch is treated as epoch rather than
+/// panicking; a warning is logged once to keep the condition visible.
+pub(crate) fn unix_now_secs() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs(),
+        Err(_) => {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!("system clock is before Unix epoch; treating time as epoch");
+            }
+            0
+        }
+    }
+}
+
 /// Errors that can occur during dark domain operations
 #[derive(Error, Debug)]
 pub enum DarkResolverError {
@@ -32,6 +51,8 @@ pub enum DarkResolverError {
     DomainExpired,
     #[error("Invalid signature")]
     InvalidSignature,
+    #[error("Record domain mismatch: expected {expected}, got {actual}")]
+    DomainMismatch { expected: String, actual: String },
     #[error("Address generation failed: {0}")]
     AddressGenerationError(String),
     #[error("DHT operation failed: {0}")]
@@ -43,6 +64,8 @@ pub enum DarkResolverError {
 /// A resolved dark domain record with quantum-resistant signatures
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DarkDomainRecord {
+    /// Full .dark domain name (e.g., "mynode.dark"); bound to the DHT key
+    pub domain: String,
     /// ML-DSA public key for signature verification
     pub signing_public_key: Vec<u8>,
     /// ML-KEM public key for encryption
@@ -91,6 +114,7 @@ pub struct AddressBookEntry {
 
 impl DarkDomainRecord {
     /// Create a new domain record
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         signing_keypair: &MlDsaKeyPair,
         encryption_public_key: Vec<u8>,
@@ -99,13 +123,12 @@ impl DarkDomainRecord {
         ttl: u32,
         owner_id: PeerId,
         libp2p_peer_id: Vec<u8>,
+        domain: String,
     ) -> Result<Self, DarkResolverError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = unix_now_secs();
 
         let mut record = Self {
+            domain,
             signing_public_key: signing_keypair.public_key().to_vec(),
             encryption_public_key,
             addresses,
@@ -172,10 +195,7 @@ impl DarkDomainRecord {
 
     /// Check if the record has expired
     pub fn is_expired(&self) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = unix_now_secs();
         now > self.expires_at
     }
 }
@@ -204,10 +224,7 @@ impl PeerIdIndexRecord {
         domain: String,
         signing_keypair: &MlDsaKeyPair,
     ) -> Result<Self, DarkResolverError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = unix_now_secs();
 
         let mut record = Self {
             peer_id,
@@ -449,6 +466,7 @@ impl DarkResolver {
             ttl,
             owner_id,
             libp2p_peer_id,
+            dark_address.domain.clone(),
         )?;
 
         // Store locally
@@ -497,6 +515,42 @@ impl DarkResolver {
                     .map_err(|e| DarkResolverError::DhtError(e.to_string()))?,
             );
             dht.put(&index_key, &index_value)?;
+
+            // Read-after-write: both records must be retrievable through the
+            // DHT before we report success — a put that never propagated must
+            // not print as registered.
+            let read_back_domain = dht.get(&key)?;
+            let Some(read_back_domain) = read_back_domain else {
+                return Err(DarkResolverError::DhtError(format!(
+                    "domain record not retrievable after publish: {}",
+                    dark_address.domain
+                )));
+            };
+            // The read-back must be the record we just published: decode it,
+            // check the domain binding and the signature.
+            let payload = match read_back_domain.first() {
+                Some(&DARK_DOMAIN_RECORD_PREFIX) => &read_back_domain[1..],
+                _ => read_back_domain.as_slice(),
+            };
+            let read_back: DarkDomainRecord = bincode::deserialize(payload)
+                .map_err(|e| DarkResolverError::DhtError(e.to_string()))?;
+            if read_back.domain != dark_address.domain {
+                return Err(DarkResolverError::DhtError(format!(
+                    "read-back record domain mismatch: expected {}, got {}",
+                    dark_address.domain, read_back.domain
+                )));
+            }
+            read_back.verify_signature().map_err(|e| {
+                DarkResolverError::DhtError(format!("read-back record signature: {e}"))
+            })?;
+
+            let read_back_index = dht.get(&index_key)?;
+            if read_back_index.is_none() {
+                return Err(DarkResolverError::DhtError(format!(
+                    "peer-index record not retrievable after publish for owner {:?}",
+                    owner_id
+                )));
+            }
         }
 
         Ok(dark_address)
@@ -539,6 +593,13 @@ impl DarkResolver {
                 .map_err(|_| DarkResolverError::StorageError)?;
 
             if let Some(record) = domains.get(domain) {
+                // The record must carry the requested domain (bound to its DHT key)
+                if record.domain != domain {
+                    return Err(DarkResolverError::DomainMismatch {
+                        expected: domain.to_string(),
+                        actual: record.domain.clone(),
+                    });
+                }
                 // Check expiration
                 if record.is_expired() {
                     return Err(DarkResolverError::DomainExpired);
@@ -560,6 +621,14 @@ impl DarkResolver {
                 };
                 let record: DarkDomainRecord = bincode::deserialize(payload)
                     .map_err(|e| DarkResolverError::DhtError(e.to_string()))?;
+
+                // The record must carry the requested domain (bound to its DHT key)
+                if record.domain != domain {
+                    return Err(DarkResolverError::DomainMismatch {
+                        expected: domain.to_string(),
+                        actual: record.domain.clone(),
+                    });
+                }
 
                 // Verify and cache
                 if record.is_expired() {
@@ -601,10 +670,7 @@ impl DarkResolver {
             name: name.clone(),
             dark_address,
             notes,
-            added_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
+            added_at: unix_now_secs(),
         };
 
         let mut book = self
@@ -758,10 +824,7 @@ impl DarkResolver {
             let tombstone = DarkDomainRemovalRecord::new(
                 domain_key,
                 signing_keypair,
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|e| DarkResolverError::CryptoError(e.to_string()))?
-                    .as_secs(),
+                unix_now_secs(),
             )?;
 
             let mut value = vec![TOMBSTONE_RECORD_PREFIX];
@@ -1002,6 +1065,7 @@ mod tests {
         let (kem_public, _) = MlKem768::keygen().unwrap();
 
         let mut record = DarkDomainRecord {
+            domain: "expired.dark".to_string(),
             signing_public_key: signing_keypair.public_key().to_vec(),
             encryption_public_key: kem_public.as_bytes().to_vec(),
             addresses: vec![NetworkAddress::new([1, 2, 3, 4], 8080)],
@@ -1053,6 +1117,7 @@ mod tests {
             3600,
             owner_id,
             vec![],
+            "signature-test.dark".to_string(),
         )
         .unwrap();
 

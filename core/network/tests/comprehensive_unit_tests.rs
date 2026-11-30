@@ -763,6 +763,7 @@ mod dark_resolver_tests {
             3600,
             owner,
             vec![],
+            "dark.test".to_string(),
         )
         .unwrap();
 

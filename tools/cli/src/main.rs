@@ -1166,7 +1166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(record) => {
                         let signature_prefix_len = record.signature.len().min(16);
                         println!("✓ Domain found:");
-                        println!("  Domain: {}", domain);
+                        println!("  Domain: {}", record.domain);
                         println!(
                             "  Signing public key: {}",
                             base58_encode(&record.signing_public_key)

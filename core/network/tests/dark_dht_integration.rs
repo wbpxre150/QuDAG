@@ -360,3 +360,47 @@ fn test_dark_domain_key_derivation_parity() {
         err
     );
 }
+
+// ---------------------------------------------------------------------------
+// Stage 13: P1-3 fail-real publish — register reports failure when replicas reject
+// -------------------------------------------------------------------------------
+
+/// A DhtClient whose reads always miss: the put succeeds locally but the
+/// record never becomes retrievable through the DHT — exactly the shape of a
+/// replica rejection (the record was never stored/read back).
+struct ReplicaRejectingDhtClient;
+
+impl qudag_network::dark_resolver::DhtClient for ReplicaRejectingDhtClient {
+    fn put(&self, _key: &[u8], _value: &[u8]) -> Result<(), DarkResolverError> {
+        Ok(())
+    }
+    fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, DarkResolverError> {
+        Ok(None)
+    }
+    fn remove(&self, _key: &[u8]) -> Result<(), DarkResolverError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_register_reports_failure_when_replicas_reject() {
+    // A fresh resolver backed by the rejecting DHT client; the record passes
+    // local validation (a valid, signed, unexpired record) but is never
+    // retrievable after publish.
+    let resolver = DarkResolver::with_dht(Arc::new(ReplicaRejectingDhtClient));
+    let owner_id = PeerId::random();
+    let mut rng = rand::thread_rng();
+    let result = resolver.register_domain(
+        Some("rejected-publish"),
+        vec![NetworkAddress::new([127, 0, 0, 1], 8080)],
+        None,
+        3600,
+        owner_id,
+        vec![],
+        &mut rng,
+    );
+    assert!(
+        result.is_err(),
+        "register must report failure when the record is not retrievable after publish"
+    );
+}
