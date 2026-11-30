@@ -5,6 +5,7 @@
 //! This module provides the networking layer for the QuDAG protocol,
 //! implementing anonymous routing, P2P communication, and traffic obfuscation.
 
+pub mod bootstrap;
 pub mod circuit_breaker;
 pub mod connection;
 pub mod connection_pool;
@@ -32,6 +33,7 @@ pub mod types;
 
 pub use dark_resolver::{DarkDomainRecord, DarkResolver, DarkResolverError};
 pub use dht_client::P2PDhtAdapter;
+pub use bootstrap::{BootstrapClient, BootstrapError, BootstrapResponse};
 pub use dht_validation::{
     ValidationConfig, ValidationError, ValidationMetrics, ValidationResult,
     ValidatingRecordStore,

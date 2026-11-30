@@ -1775,7 +1775,7 @@ pub async fn start_node(
 
     // Start the node
     manager
-        .start_node(port, data_dir, peers, true) // Run in foreground
+        .start_node(port, data_dir, peers, true, Default::default()) // Run in foreground
         .await
         .map_err(|e| CliError::Node(format!("Failed to start node: {}", e)))?;
 

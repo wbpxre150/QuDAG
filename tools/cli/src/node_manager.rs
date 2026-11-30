@@ -60,6 +60,17 @@ impl Default for NodeManagerConfig {
     }
 }
 
+/// Bootstrap flags threaded through the background daemon spawn.
+#[derive(Debug, Clone, Default)]
+pub struct BootstrapFlags {
+    /// Bootstrap server URLs to query at startup
+    pub servers: Vec<String>,
+    /// Pinned ML-DSA public keys (hex or base64) for the servers
+    pub keys: Vec<String>,
+    /// Dev-only: continue with an empty peer list if all servers are unreachable
+    pub fail_open: bool,
+}
+
 /// Node process manager
 pub struct NodeManager {
     config: NodeManagerConfig,
@@ -105,7 +116,13 @@ impl NodeManager {
         data_dir: Option<PathBuf>,
         peers: Vec<String>,
         foreground: bool,
+        bootstrap: BootstrapFlags,
     ) -> Result<()> {
+        let BootstrapFlags {
+            servers: bootstrap_servers,
+            keys: bootstrap_server_keys,
+            fail_open: bootstrap_fail_open,
+        } = bootstrap;
         // Check if already running
         if self.is_running().await {
             return Err(anyhow!("Node is already running"));
@@ -125,6 +142,9 @@ impl NodeManager {
                 if !peers.is_empty() {
                     config.initial_peers = peers.clone();
                 }
+                config.bootstrap_servers = bootstrap_servers.clone();
+                config.bootstrap_server_keys = bootstrap_server_keys.clone();
+                config.bootstrap_fail_open = bootstrap_fail_open;
                 Ok(())
             })
             .await?;
@@ -151,6 +171,18 @@ impl NodeManager {
 
         for peer in &peers {
             cmd.arg("--peer").arg(peer);
+        }
+
+        for server in &bootstrap_servers {
+            cmd.arg("--bootstrap-server").arg(server);
+        }
+
+        for key in &bootstrap_server_keys {
+            cmd.arg("--bootstrap-server-key").arg(key);
+        }
+
+        if bootstrap_fail_open {
+            cmd.arg("--bootstrap-fail-open");
         }
 
         // Configure process
@@ -251,12 +283,15 @@ impl NodeManager {
         info!("Restarting node...");
 
         // Get current configuration
-        let (port, data_dir, peers) = if let Some(state) = self.state.read().await.as_ref() {
+        let (port, data_dir, peers, bootstrap_servers, bootstrap_server_keys, bootstrap_fail_open) = if let Some(state) = self.state.read().await.as_ref() {
             let config = self.config_manager.load_config().await?;
             (
                 Some(state.port),
                 Some(state.data_dir.clone()),
                 config.initial_peers,
+                config.bootstrap_servers,
+                config.bootstrap_server_keys,
+                config.bootstrap_fail_open,
             )
         } else {
             return Err(anyhow!("No node is currently running"));
@@ -269,7 +304,18 @@ impl NodeManager {
         tokio::time::sleep(Duration::from_secs(2)).await;
 
         // Start the node with same configuration
-        self.start_node(port, data_dir, peers, false).await?;
+        self.start_node(
+            port,
+            data_dir,
+            peers,
+            false,
+            BootstrapFlags {
+                servers: bootstrap_servers,
+                keys: bootstrap_server_keys,
+                fail_open: bootstrap_fail_open,
+            },
+        )
+        .await?;
 
         Ok(())
     }

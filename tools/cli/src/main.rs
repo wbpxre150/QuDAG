@@ -22,6 +22,28 @@ pub struct NodeConfig {
     pub network_port: u16,
     pub max_peers: usize,
     pub initial_peers: Vec<String>,
+    /// Bootstrap server URLs to fetch peers from at startup
+    pub bootstrap_servers: Vec<String>,
+    /// ML-DSA public keys (raw bytes) pinned for bootstrap server signatures
+    pub bootstrap_server_keys: Vec<Vec<u8>>,
+    /// Dev-only: continue with an empty list if all bootstrap servers fail
+    pub bootstrap_fail_open: bool,
+}
+
+/// Parse a pinned bootstrap-server key (hex or base64).
+fn parse_bootstrap_key(raw: &str) -> Result<Vec<u8>, String> {
+    if let Ok(bytes) = hex::decode(raw) {
+        return Ok(bytes);
+    }
+    use base64::{engine::general_purpose, Engine as _};
+    general_purpose::STANDARD
+        .decode(raw)
+        .map_err(|e| format!("invalid bootstrap-server-key '{}': {}", raw, e))
+}
+
+/// Parse repeated key flags into raw key bytes.
+fn parse_bootstrap_keys(raw: &[String]) -> Result<Vec<Vec<u8>>, String> {
+    raw.iter().map(|k| parse_bootstrap_key(k)).collect()
 }
 
 #[derive(Parser)]
@@ -51,6 +73,19 @@ enum Commands {
         /// Initial peers to connect to
         #[arg(long = "peer")]
         peers: Vec<String>,
+
+        /// Bootstrap server URL (ML-DSA-signed; may be repeated)
+        #[arg(long = "bootstrap-server")]
+        bootstrap_server: Vec<String>,
+
+        /// Pinned ML-DSA public key for bootstrap servers (hex or base64; may be repeated)
+        #[arg(long = "bootstrap-server-key")]
+        bootstrap_server_key: Vec<String>,
+
+        /// Dev-only opt-out of fail-closed bootstrap: start with an empty peer
+        /// list if all bootstrap servers are unreachable (never default)
+        #[arg(long = "bootstrap-fail-open")]
+        bootstrap_fail_open: bool,
 
         /// Run node in background (daemon mode)
         #[arg(short = 'b', long = "background")]
@@ -103,6 +138,18 @@ enum Commands {
         /// Initial peers
         #[arg(long)]
         peer: Vec<String>,
+
+        /// Bootstrap server URL (may be repeated)
+        #[arg(long = "bootstrap-server")]
+        bootstrap_server: Vec<String>,
+
+        /// Pinned ML-DSA public key for bootstrap servers (hex or base64; may be repeated)
+        #[arg(long = "bootstrap-server-key")]
+        bootstrap_server_key: Vec<String>,
+
+        /// Dev-only opt-out of fail-closed bootstrap
+        #[arg(long = "bootstrap-fail-open")]
+        bootstrap_fail_open: bool,
     },
 
     /// Get node status
@@ -688,6 +735,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             log_level,
             peers,
+            bootstrap_server,
+            bootstrap_server_key,
+            bootstrap_fail_open,
             background,
         } => {
             // Set log level
@@ -704,7 +754,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 // Start in background
                 manager
-                    .start_node(Some(port), data_dir, peers, false)
+                    .start_node(
+                        Some(port),
+                        data_dir,
+                        peers,
+                        false,
+                        qudag_cli::node_manager::BootstrapFlags {
+                            servers: bootstrap_server,
+                            keys: bootstrap_server_key,
+                            fail_open: bootstrap_fail_open,
+                        },
+                    )
                     .await?;
 
                 println!("✓ QuDAG node started in background");
@@ -720,6 +780,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     network_port: port,
                     max_peers: 50,
                     initial_peers: peers,
+                    bootstrap_servers: bootstrap_server,
+                    bootstrap_server_keys: parse_bootstrap_keys(&bootstrap_server_key)?,
+                    bootstrap_fail_open,
                 };
 
                 // Start the real node
@@ -792,6 +855,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             port,
             data_dir,
             peer,
+            bootstrap_server,
+            bootstrap_server_key,
+            bootstrap_fail_open,
         } => {
             // This is the actual node process that runs
             info!("Running QuDAG node process on port {}", port);
@@ -801,6 +867,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 network_port: port,
                 max_peers: 50,
                 initial_peers: peer,
+                bootstrap_servers: bootstrap_server,
+                bootstrap_server_keys: parse_bootstrap_keys(&bootstrap_server_key)?,
+                bootstrap_fail_open,
             };
 
             // Start the real node runner
@@ -1797,6 +1866,9 @@ async fn run_node(node_config: NodeConfig) -> Result<(), Box<dyn std::error::Err
         listen_addrs: vec![format!("/ip4/0.0.0.0/tcp/{}", node_config.network_port)],
         bootstrap_peers: node_config.initial_peers.clone(),
         max_connections: node_config.max_peers,
+        bootstrap_servers: node_config.bootstrap_servers.clone(),
+        bootstrap_server_keys: node_config.bootstrap_server_keys.clone(),
+        bootstrap_fail_open: node_config.bootstrap_fail_open,
         ..Default::default()
     };
 
@@ -1809,6 +1881,8 @@ async fn run_node(node_config: NodeConfig) -> Result<(), Box<dyn std::error::Err
     println!("  P2P Port: {}", node_config.network_port);
     println!("  Data directory: {:?}", node_config.data_dir);
     println!("  Initial peers: {:?}", node_config.initial_peers);
+    println!("  Bootstrap servers: {:?}", node_config.bootstrap_servers);
+    println!("  Bootstrap fail-open (dev-only): {}", node_config.bootstrap_fail_open);
     println!("  Max peers: {}", node_config.max_peers);
 
     println!("Creating P2P network configuration...");

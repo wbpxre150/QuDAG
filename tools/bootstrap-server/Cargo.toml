@@ -1,0 +1,39 @@
+[package]
+name = "qudag-bootstrap-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "ML-DSA-signed, fail-closed HTTP bootstrap service for QuDAG"
+keywords = ["p2p", "bootstrap", "ml-dsa", "http"]
+categories = ["network-programming"]
+
+[[bin]]
+name = "qudag-bootstrap-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.7"
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+blake3 = { workspace = true }
+zeroize = { workspace = true }
+bincode = { workspace = true }
+hex = { workspace = true }
+futures = { workspace = true }
+rand = { workspace = true }
+qudag-crypto = { path = "../../core/crypto" }
+libp2p = { version = "0.57", features = ["tokio", "tcp", "noise", "yamux", "kad", "identify", "ping", "dns", "macros"] }
+
+[[test]]
+name = "bootstrap_server_tests"
+path = "tests/bootstrap_server_tests.rs"
+
+[dev-dependencies]
+reqwest = { version = "0.12", features = ["json"], default-features = false }

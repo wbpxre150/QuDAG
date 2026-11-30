@@ -16,7 +16,17 @@ pub struct NodeConfig {
     /// Maximum peers
     pub max_peers: usize,
     /// Initial peers
+    #[serde(default)]
     pub initial_peers: Vec<String>,
+    /// Bootstrap server URLs to fetch peers from at startup
+    #[serde(default)]
+    pub bootstrap_servers: Vec<String>,
+    /// Pinned ML-DSA public keys (hex or base64) for bootstrap servers
+    #[serde(default)]
+    pub bootstrap_server_keys: Vec<String>,
+    /// Dev-only: continue with an empty peer list if all servers are unreachable
+    #[serde(default)]
+    pub bootstrap_fail_open: bool,
 }
 
 /// Extended node configuration for CLI
@@ -65,6 +75,9 @@ impl Default for NodeConfig {
             network_port: 8000,
             max_peers: 50,
             initial_peers: Vec::new(),
+            bootstrap_servers: Vec::new(),
+            bootstrap_server_keys: Vec::new(),
+            bootstrap_fail_open: false,
         }
     }
 }

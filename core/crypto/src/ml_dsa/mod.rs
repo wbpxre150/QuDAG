@@ -360,6 +360,37 @@ impl MlDsaKeyPair {
         })
     }
 
+    /// Create a key pair from raw public/secret key bytes.
+    ///
+    /// Used to reload a persisted ML-DSA signing keypair so the server can
+    /// keep a stable signing identity across restarts.
+    pub fn from_bytes(public_key: &[u8], secret_key: &[u8]) -> Result<Self, MlDsaError> {
+        if public_key.len() != ML_DSA_PUBLIC_KEY_SIZE {
+            return Err(MlDsaError::InvalidKeyLength {
+                expected: ML_DSA_PUBLIC_KEY_SIZE,
+                found: public_key.len(),
+            });
+        }
+        if secret_key.len() != ML_DSA_SECRET_KEY_SIZE {
+            return Err(MlDsaError::InvalidKeyLength {
+                expected: ML_DSA_SECRET_KEY_SIZE,
+                found: secret_key.len(),
+            });
+        }
+
+        let internal_public = <PublicKey as PqPublicKeyTrait>::from_bytes(public_key)
+            .map_err(|_| MlDsaError::InvalidPublicKey("Failed to parse public key".to_string()))?;
+        let internal_secret = <SecretKey as PqSecretKeyTrait>::from_bytes(secret_key)
+            .map_err(|_| MlDsaError::InvalidSecretKey("Failed to parse secret key".to_string()))?;
+
+        Ok(Self {
+            public_key: public_key.to_vec(),
+            secret_key: secret_key.to_vec(),
+            internal_public,
+            internal_secret,
+        })
+    }
+
     /// Get a reference to the public key bytes
     pub fn public_key(&self) -> &[u8] {
         &self.public_key

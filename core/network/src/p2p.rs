@@ -154,6 +154,17 @@ pub struct NetworkConfig {
     pub strict_dht_validation: bool,
     /// Maximum DHT record size in bytes
     pub max_dht_record_size: usize,
+    /// Bootstrap server URLs (e.g. http://127.0.0.1:8080)
+    ///
+    /// Peers are fetched from these servers at startup and added to Kademlia
+    /// and dialed explicitly. Fail-closed by default (see `bootstrap_fail_open`).
+    pub bootstrap_servers: Vec<String>,
+    /// ML-DSA public keys (raw bytes) that bootstrap servers must sign with
+    pub bootstrap_server_keys: Vec<Vec<u8>>,
+    /// Dev-only opt-out of fail-closed behavior: when true, a failed bootstrap
+    /// fetch does not abort startup (empty list is used instead).
+    /// Defaults to **false** — fail closed.
+    pub bootstrap_fail_open: bool,
 }
 
 impl Default for NetworkConfig {
@@ -179,6 +190,9 @@ impl Default for NetworkConfig {
             enable_dht_validation: true,
             strict_dht_validation: true,
             max_dht_record_size: 10_000,
+            bootstrap_servers: vec![],
+            bootstrap_server_keys: vec![],
+            bootstrap_fail_open: false,
         }
     }
 }
@@ -679,15 +693,43 @@ impl P2PNode {
             self.swarm.listen_on(addr)?;
         }
 
-        // Add bootstrap peers to Kademlia
-        for peer_addr_str in &self.config.bootstrap_peers {
+        // Fetch bootstrap peers from the configured bootstrap servers BEFORE
+        // kad.bootstrap(). Fail-closed by default: a failed fetch aborts
+        // startup with an error unless bootstrap_fail_open (dev-only) is set.
+        let fetched = crate::bootstrap::fetch_bootstrap_peers(
+            &self.config.bootstrap_servers,
+            &self.config.bootstrap_server_keys,
+            self.config.timeout,
+            self.config.bootstrap_fail_open,
+            3,
+        )
+        .await?;
+
+        let mut bootstrap_addrs = self.config.bootstrap_peers.clone();
+        for addr in fetched {
+            bootstrap_addrs.push(addr.to_string());
+        }
+
+        // Add every bootstrap and --peer multiaddr to Kademlia AND explicitly
+        // dial it. A missing /p2p/<PeerId> is a hard startup error.
+        for peer_addr_str in &bootstrap_addrs {
             let peer_addr: Multiaddr = peer_addr_str.parse()?;
-            if let Some(peer_id) = extract_peer_id(&peer_addr) {
-                self.swarm
-                    .behaviour_mut()
-                    .kademlia
-                    .add_address(&peer_id, peer_addr);
-            }
+
+            let peer_id = extract_peer_id(&peer_addr).ok_or_else(|| {
+                format!(
+                    "Peer multiaddr '{}' is missing /p2p/<PeerId> — expected e.g. /ip4/127.0.0.1/tcp/4001/p2p/<PeerId>",
+                    peer_addr_str
+                )
+            })?;
+
+            self.swarm
+                .behaviour_mut()
+                .kademlia
+                .add_address(&peer_id, peer_addr.clone());
+
+            self.swarm.dial(peer_addr).map_err(|e| {
+                format!("Failed to dial bootstrap peer '{}': {}", peer_addr_str, e)
+            })?;
         }
 
         // Bootstrap Kademlia

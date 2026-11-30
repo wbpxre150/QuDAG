@@ -3891,12 +3891,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "qudag-bootstrap-server"
+version = "0.6.0"
+dependencies = [
+ "axum",
+ "bincode",
+ "blake3",
+ "clap",
+ "futures",
+ "hex",
+ "libp2p",
+ "qudag-crypto",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "qudag-cli"
 version = "0.6.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
  "async-trait",
+ "base64 0.21.7",
  "clap",
  "dirs",
  "futures",
@@ -4099,6 +4122,7 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "async-trait",
+ "axum",
  "base64 0.21.7",
  "bincode",
  "blake3",
@@ -4111,6 +4135,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "either",
  "futures",
+ "hex",
  "hkdf 0.12.4",
  "libp2p",
  "lru",
@@ -4119,6 +4144,7 @@ dependencies = [
  "mockito",
  "parking_lot 0.12.5",
  "proptest",
+ "qudag-bootstrap-server",
  "qudag-crypto",
  "qudag-dag",
  "quinn",
