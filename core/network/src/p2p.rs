@@ -1,5 +1,6 @@
 use either::Either;
 use libp2p::{
+    autonat,
     core::{
         multiaddr::{Multiaddr, Protocol},
         transport::{Boxed, MemoryTransport, Transport as LibP2PTransport},
@@ -36,6 +37,8 @@ pub enum NetworkBehaviourEvent {
     RelayClient(relay::client::Event),
     Dcutr(dcutr::Event),
     RequestResponse(request_response::Event<QuDagRequest, QuDagResponse>),
+    /// Autonat behaviour (Phase 4b)
+    Autonat(autonat::Event),
 }
 
 // Implement From traits for all event types
@@ -64,6 +67,22 @@ impl From<Either<mdns::Event, void::Void>> for NetworkBehaviourEvent {
             Either::Left(mdns_event) => NetworkBehaviourEvent::Mdns(mdns_event),
             Either::Right(void) => match void {},
         }
+    }
+}
+
+// Handle Toggle<T> event conversion for AUTONAT
+impl From<Either<autonat::Event, void::Void>> for NetworkBehaviourEvent {
+    fn from(event: Either<autonat::Event, void::Void>) -> Self {
+        match event {
+            Either::Left(autonat_event) => NetworkBehaviourEvent::Autonat(autonat_event),
+            Either::Right(void) => match void {},
+        }
+    }
+}
+
+impl From<autonat::Event> for NetworkBehaviourEvent {
+    fn from(event: autonat::Event) -> Self {
+        NetworkBehaviourEvent::Autonat(event)
     }
 }
 
@@ -134,6 +153,8 @@ use crate::onion::{
 // Optimization features disabled for initial release
 // use crate::optimized::message_chunking::{MessageChunker, ChunkerConfig, ChunkedMessage};
 use crate::types::{MessagePriority, NetworkMessage};
+use crate::connection::{ConnectionManager, EvictionResult};
+use crate::relay_service::RelaySwarmState;
 
 /// Response channel for a DHT put query
 type DhtPutResponse = oneshot::Sender<Result<(), Box<dyn Error + Send + Sync>>>;
@@ -188,6 +209,13 @@ pub struct NetworkConfig {
     /// PeerId of the node's relay swarm (its own persisted identity), when the
     /// relay service is running alongside this client node.
     pub relay_peer_id: Option<LibP2PPeerId>,
+    /// Enable the autonat behaviour in the client swarm (default true).
+    pub enable_autonat: bool,
+    /// Shared state of the node's relay swarm (second swarm), when it is
+    /// running alongside this client node. The client node writes the
+    /// autonat-confirmed external address into [`RelaySwarmState::external_addr`]
+    /// so the relay swarm's advertised address reflects the confirmed address.
+    pub relay_state: Option<Arc<std::sync::Mutex<RelaySwarmState>>>,
 }
 
 impl Default for NetworkConfig {
@@ -218,6 +246,8 @@ impl Default for NetworkConfig {
             bootstrap_fail_open: false,
             relay_port: crate::relay_service::DEFAULT_RELAY_PORT,
             relay_peer_id: None,
+            enable_autonat: true,
+            relay_state: None,
         }
     }
 }
@@ -288,6 +318,8 @@ pub struct NetworkBehaviourImpl {
     pub relay_client: relay::client::Behaviour,
     /// Direct connection upgrade through relay
     pub dcutr: dcutr::Behaviour,
+    /// Autonat for NAT traversal status confirmation (Phase 4b)
+    pub autonat: Toggle<autonat::Behaviour>,
     /// Request-response protocol for custom messages
     pub request_response: request_response::cbor::Behaviour<QuDagRequest, QuDagResponse>,
 }
@@ -382,6 +414,11 @@ pub enum P2PCommand {
         circuit_id: u64,
         payload: Vec<u8>,
         response: oneshot::Sender<Result<(), Box<dyn Error + Send + Sync>>>,
+    },
+    /// Evict the least-valuable DHT connections to make room (Phase 4b)
+    EvictDhtConnections {
+        needed_slots: usize,
+        response: oneshot::Sender<EvictionResult>,
     },
 }
 /// Events emitted by the P2P network
@@ -489,6 +526,8 @@ pub struct P2PNode {
     active_circuits: HashMap<(LibP2PPeerId, LibP2PPeerId), CircuitInfo>,
     /// Relay swarms we have already reserved a circuit on (client side)
     reserved_relay_peers: HashSet<LibP2PPeerId>,
+    /// Connection manager owning the (extended) tested pool (Phase 4b)
+    connection_manager: ConnectionManager,
     // Message chunker for large messages (disabled for initial release)
     // message_chunker: MessageChunker,
 }
@@ -762,6 +801,22 @@ impl P2PHandle {
             .map_err(|_| "P2P node offline")?;
         rx.await.map_err(|_| "Command failed")?
     }
+
+    /// Evict the least-valuable DHT connections to make room (Phase 4b)
+    pub async fn evict_dht_connections(
+        &self,
+        needed_slots: usize,
+    ) -> Result<EvictionResult, Box<dyn Error + Send + Sync>> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(P2PCommand::EvictDhtConnections {
+                needed_slots,
+                response: tx,
+            })
+            .map_err(|_| "P2P node offline")?;
+        let result = rx.await.map_err(|_| "Command failed")?;
+        Ok(result)
+    }
 }
 
 impl P2PNode {
@@ -828,6 +883,18 @@ impl P2PNode {
         let relay = relay::Behaviour::new(local_peer_id, Default::default());
         let dcutr = dcutr::Behaviour::new(local_peer_id);
 
+        // Set up autonat (Phase 4b): default config (retry/timeout per the
+        // vendored libp2p-autonat); use_connected is true, so no explicit
+        // servers are needed — connected peers serve as probe servers.
+        let autonat = if config.enable_autonat {
+            Toggle::from(Some(autonat::Behaviour::new(
+                local_peer_id,
+                autonat::Config::default(),
+            )))
+        } else {
+            Toggle::from(None)
+        };
+
         // Set up request-response protocol
         let protocols = std::iter::once((
             StreamProtocol::new("/qudag/req/2.0.0"),
@@ -846,6 +913,7 @@ impl P2PNode {
             relay,
             relay_client,
             dcutr,
+            autonat,
             request_response,
         };
 
@@ -854,7 +922,8 @@ impl P2PNode {
             transport,
             behaviour,
             local_peer_id,
-            libp2p::swarm::Config::with_tokio_executor(),
+            libp2p::swarm::Config::with_tokio_executor()
+                .with_idle_connection_timeout(Duration::from_secs(3600)),
         );
 
         // Set up channels and state
@@ -863,6 +932,9 @@ impl P2PNode {
         let (app_response_forwarder_tx, app_response_forwarder_rx) = mpsc::unbounded_channel();
         let (router_tx, _) = mpsc::channel(1024);
         let router = Router::new(router_tx);
+
+        // Connection manager owning the (extended) connection pool (Phase 4b)
+        let connection_manager = ConnectionManager::new(config.max_connections);
 
         // Initialize traffic obfuscation
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&config.obfuscation_key));
@@ -942,6 +1014,7 @@ impl P2PNode {
             active_reservations: HashMap::new(),
             active_circuits: HashMap::new(),
             reserved_relay_peers: HashSet::new(),
+            connection_manager,
             // message_chunker,
         };
 
@@ -1073,6 +1146,18 @@ impl P2PNode {
             SwarmEvent::NewListenAddr { address, .. } => {
                 info!("Listening on {}", address);
             }
+            SwarmEvent::ExternalAddrConfirmed { address } => {
+                // Phase 4b: autonat (or the app) confirmed an external
+                // address. Re-affirm it into the swarm's external-address set
+                // and record it in the relay swarm's shared state so the
+                // relay's advertised address reflects the confirmed one.
+                self.swarm.add_external_address(address.clone());
+                if let Some(state) = &self.config.relay_state {
+                    if let Ok(mut relay_state) = state.lock() {
+                        relay_state.external_addr = Some(address.clone());
+                    }
+                }
+            }
             SwarmEvent::ConnectionEstablished {
                 peer_id,
                 endpoint,
@@ -1164,10 +1249,44 @@ impl P2PNode {
             NetworkBehaviourEvent::Dcutr(dcutr_event) => {
                 self.handle_dcutr_event(dcutr_event).await?;
             }
+            NetworkBehaviourEvent::Autonat(autonat_event) => {
+                self.handle_autonat_event(autonat_event).await?;
+            }
         }
         Ok(())
     }
 
+    /// Handle autonat events (Phase 4b)
+    ///
+    /// Logs the confirmed external address when the NAT status flips to
+    /// public; inbound/outbound probes are debug-only (high volume).
+    async fn handle_autonat_event(
+        &mut self,
+        event: autonat::Event,
+    ) -> Result<(), Box<dyn Error>> {
+        match event {
+            autonat::Event::StatusChanged {
+                new: autonat::NatStatus::Public(addr),
+                ..
+            } => {
+                info!("Autonat confirmed external address: {}", addr);
+            }
+            autonat::Event::StatusChanged {
+                new: autonat::NatStatus::Private,
+                ..
+            } => {
+                debug!("Autonat reports private-only connectivity");
+            }
+            autonat::Event::StatusChanged {
+                new: autonat::NatStatus::Unknown,
+                ..
+            } => {
+                debug!("Autonat: NAT status unknown");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     /// Handle Kademlia events
     async fn handle_kademlia_event(&mut self, event: kad::Event) -> Result<(), Box<dyn Error>> {
         match event {
@@ -1835,6 +1954,13 @@ impl P2PNode {
                 };
                 let _ = response.send(result);
             }
+            P2PCommand::EvictDhtConnections {
+                needed_slots,
+                response,
+            } => {
+                let result = self.connection_manager.evict_dht_connections(needed_slots);
+                let _ = response.send(result);
+            }
         }
     }
 
@@ -2363,5 +2489,45 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config_large.kad_replication_factor, 20);
+    }
+
+    #[tokio::test]
+    async fn test_autonat_wired() {
+        // 1. The behaviour set contains autonat
+        let config = NetworkConfig {
+            enable_autonat: true,
+            ..Default::default()
+        };
+        let (node, _handle) = P2PNode::new(config).await.unwrap();
+        assert!(node.swarm.behaviour().autonat.is_enabled());
+
+        // 2. P2PNode::new constructs it with enable_autonat true (the default)
+        let (default_node, _default_handle) = P2PNode::new(NetworkConfig::default()).await.unwrap();
+        assert!(default_node.swarm.behaviour().autonat.is_enabled());
+
+        // enable_autonat = false disables it entirely
+        let (disabled_node, _disabled_handle) = P2PNode::new(NetworkConfig {
+            enable_autonat: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(!disabled_node.swarm.behaviour().autonat.is_enabled());
+
+        // 3. The event arm dispatches a synthetic autonat::Event without panicking
+        let mut node = default_node;
+        let synthetic = autonat::Event::StatusChanged {
+            old: autonat::NatStatus::Unknown,
+            new: autonat::NatStatus::Public(
+                "/ip4/203.0.113.1/tcp/4001".parse().unwrap(),
+            ),
+        };
+        node.handle_autonat_event(synthetic).await.unwrap();
+
+        // A synthetic ExternalAddrConfirmed swarm event is handled without panic
+        let event = SwarmEvent::ExternalAddrConfirmed {
+            address: "/ip4/203.0.113.1/tcp/4001".parse().unwrap(),
+        };
+        node.handle_swarm_event(event).await.unwrap();
     }
 }

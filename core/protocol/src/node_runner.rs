@@ -218,11 +218,13 @@ impl NodeRunner {
             .start()
             .map_err(|e| NodeRunnerError::NetworkError(e.to_string()))?;
         let relay_peer_id = relay_service.peer_id();
+        let relay_state = relay_service.shared_state();
         self.relay_service = Some(relay_service);
 
         // Initialize P2P node (with the relay service's PeerId threaded through)
         let mut p2p_config = self.config.p2p_config.clone();
         p2p_config.relay_peer_id = Some(relay_peer_id);
+        p2p_config.relay_state = Some(relay_state);
         let (mut p2p_node, p2p_handle) = P2PNode::new(p2p_config)
             .await
             .map_err(|e| NodeRunnerError::NetworkError(e.to_string()))?;

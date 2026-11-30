@@ -491,9 +491,69 @@ pub struct ConnectionManager {
     maintenance_handle: Option<tokio::task::JoinHandle<()>>,
     /// Global connection limits
     connection_limits: ConnectionLimits,
+    /// DHT connection limit (Phase 4b; capped at 70% of max_connections)
+    dht_connection_limit: DhtConnectionLimit,
     /// Performance monitoring interval
     #[allow(dead_code)]
     monitoring_interval: Duration,
+}
+
+/// DHT connection limit configuration (Phase 4b).
+///
+/// Caps the number of connections the DHT may occupy at `percentage`
+/// of the global `max_connections`, leaving room for onion circuit-building
+/// and other traffic.
+#[derive(Debug, Clone)]
+pub struct DhtConnectionLimit {
+    /// Percentage of max_connections allocated to DHT (0.0 to 1.0)
+    pub percentage: f64,
+    /// Global maximum connections
+    pub global_max: usize,
+}
+
+impl DhtConnectionLimit {
+    /// Create a new DHT connection limit.
+    ///
+    /// `percentage` is clamped to 0.0..=1.0.
+    pub fn new(percentage: f64, global_max: usize) -> Self {
+        Self {
+            percentage: percentage.clamp(0.0, 1.0),
+            global_max,
+        }
+    }
+
+    /// Effective DHT limit: `percentage` of the global max.
+    pub fn effective_limit(&self) -> usize {
+        (self.global_max as f64 * self.percentage) as usize
+    }
+
+    /// Minimum DHT connections to maintain after eviction (half the limit).
+    pub fn minimum_threshold(&self) -> usize {
+        self.effective_limit() / 2
+    }
+}
+
+/// Result of a DHT eviction pass (Phase 4b).
+#[derive(Debug, Clone, Default)]
+pub struct EvictionResult {
+    /// Number of connections successfully evicted
+    pub evicted_count: usize,
+    /// Peers whose connections were evicted
+    pub evicted_peers: Vec<PeerId>,
+    /// Peers that failed to evict (with reasons)
+    pub failures: Vec<(PeerId, String)>,
+}
+
+impl EvictionResult {
+    /// Check if no peer failed to evict
+    pub fn is_successful(&self) -> bool {
+        self.failures.is_empty()
+    }
+
+    /// Check if we evicted enough connections to meet the target
+    pub fn met_target(&self, target: usize) -> bool {
+        self.evicted_count >= target
+    }
 }
 
 /// Extended connection information with health and performance metrics
@@ -1317,6 +1377,7 @@ impl ConnectionManager {
             quality_scores: Arc::new(DashMap::new()),
             maintenance_handle: None,
             connection_limits,
+            dht_connection_limit: DhtConnectionLimit::new(0.70, max_connections),
             monitoring_interval: Duration::from_secs(30),
         }
     }
@@ -1774,6 +1835,55 @@ impl ConnectionManager {
     /// Get current connection limits
     pub fn get_connection_limits(&self) -> &ConnectionLimits {
         &self.connection_limits
+    }
+
+    /// Current DHT connection limit (Phase 4b)
+    pub fn dht_connection_limit(&self) -> &DhtConnectionLimit {
+        &self.dht_connection_limit
+    }
+
+    /// Evict the least-valuable connections to make room (Phase 4b).
+    ///
+    /// Connections are scored by their quality score (ascending — lowest
+    /// score is evicted first). Eviction never removes connections down to
+    /// the minimum threshold (half the effective DHT limit), so the manager
+    /// keeps a baseline of DHT connections. Returns the eviction result.
+    pub fn evict_dht_connections(&self, needed_slots: usize) -> EvictionResult {
+        let minimum_threshold = self.dht_connection_limit.minimum_threshold();
+        let current = self.connections.len();
+        let max_evictable = current.saturating_sub(minimum_threshold);
+        if max_evictable == 0 || needed_slots == 0 {
+            return EvictionResult::default();
+        }
+        let target = needed_slots.min(max_evictable);
+
+        // Least-valuable first: ascending quality score. New connections
+        // (score 1.0 but no history) are treated conservatively — they are
+        // evicted last, alongside high-quality connections.
+        let mut candidates: Vec<(PeerId, f64)> = self
+            .connections
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().quality_score))
+            .collect();
+        candidates.sort_by(|a, b| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut evicted_peers = Vec::new();
+        let failures = Vec::new();
+        for (peer_id, _) in candidates.into_iter().take(target) {
+            self.connections.remove(&peer_id);
+            self.connection_pool.remove(&peer_id);
+            self.quality_scores.remove(&peer_id);
+            evicted_peers.push(peer_id);
+        }
+
+        EvictionResult {
+            evicted_count: evicted_peers.len(),
+            evicted_peers,
+            failures,
+        }
     }
 }
 
@@ -2437,5 +2547,77 @@ mod tests {
         println!("Messages per second: {:.2}", throughput);
         println!("Throughput: {:.2} MB/s", mb_per_sec);
         println!("Total time: {:?}", elapsed);
+    }
+
+    #[test]
+    fn test_dht_connection_limit_cap_arithmetic() {
+        // 70% cap: 50 max → 35 DHT connections
+        let limit = DhtConnectionLimit::new(0.70, 50);
+        assert_eq!(limit.effective_limit(), 35);
+        assert_eq!(limit.minimum_threshold(), 17);
+
+        // 70% cap: 100 max → 70 DHT connections
+        let limit100 = DhtConnectionLimit::new(0.70, 100);
+        assert_eq!(limit100.effective_limit(), 70);
+        assert_eq!(limit100.minimum_threshold(), 35);
+
+        // Percentage is clamped into 0.0..=1.0
+        assert_eq!(DhtConnectionLimit::new(2.5, 100).effective_limit(), 100);
+        assert_eq!(DhtConnectionLimit::new(-1.0, 100).effective_limit(), 0);
+
+        // The cap is actually stored on the pool built with a max_connections budget
+        let manager = ConnectionManager::new(50);
+        assert_eq!(manager.dht_connection_limit().effective_limit(), 35);
+    }
+
+    #[test]
+    fn test_evict_dht_connections_picks_least_valuable() {
+        let manager = ConnectionManager::new(20); // 70% cap → limit 14, min threshold 7
+
+        // Insert 12 connections with distinct quality scores
+        let mut peers = Vec::new();
+        for i in 0..12 {
+            let peer = PeerId::random();
+            let mut info = ConnectionInfo::new(ConnectionStatus::Connected);
+            info.quality_score = 0.2 + (i as f64) * 0.07; // 0.2, 0.27, ..., 0.97
+            manager.connections.insert(peer, info);
+            peers.push(peer);
+        }
+
+        // Evict 3 connections: the three lowest-quality (last inserted with
+        // the smallest scores) must go, keeping the 9 best
+        let result = manager.evict_dht_connections(3);
+        assert_eq!(result.evicted_count, 3);
+        assert!(result.is_successful());
+        assert!(result.met_target(3));
+
+        // The evicted peers are exactly the three lowest-quality ones (peers[0..3])
+        let evicted: std::collections::HashSet<PeerId> = result.evicted_peers.into_iter().collect();
+        assert!(evicted.contains(&peers[0]));
+        assert!(evicted.contains(&peers[1]));
+        assert!(evicted.contains(&peers[2]));
+        assert!(!evicted.contains(&peers[3]));
+
+        // 9 connections remain; the best-quality peer survives
+        assert_eq!(manager.connections.len(), 9);
+        assert!(manager.connections.contains_key(&peers[11]));
+    }
+
+    #[test]
+    fn test_evict_dht_connections_respects_minimum_threshold() {
+        let manager = ConnectionManager::new(10); // 70% → limit 7, min threshold 3
+
+        for _ in 0..6 {
+            let peer = PeerId::random();
+            let mut info = ConnectionInfo::new(ConnectionStatus::Connected);
+            info.quality_score = 0.5;
+            manager.connections.insert(peer, info);
+        }
+
+        // Only the connections above the minimum threshold can go:
+        // 6 - 3 = 3 max evictable, and we ask for 10.
+        let result = manager.evict_dht_connections(10);
+        assert_eq!(result.evicted_count, 3);
+        assert_eq!(manager.connections.len(), 3);
     }
 }

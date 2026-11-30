@@ -122,6 +122,14 @@ pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn 
 pub struct RelaySwarmState {
     /// The observed listen address (set once the first NewListenAddr arrives)
     pub listen_addr: Option<Multiaddr>,
+    /// External address confirmed by autonat on the client swarm (Phase 4b).
+    ///
+    /// Set by the client node's autonat `ExternalAddrConfirmed` handler via the
+    /// shared state, so the relay swarm's advertised address quality reflects
+    /// the confirmed address. The relay swarm still sets `Status::Enable`
+    /// explicitly at startup (Stage 8) — this only improves the advertised
+    /// address, not the status.
+    pub external_addr: Option<Multiaddr>,
     /// Peers whose reservations were accepted on the relay swarm
     pub reserved_peers: Vec<LibP2PPeerId>,
     /// `(src, dst)` circuit pairs accepted on the relay swarm
@@ -160,6 +168,20 @@ impl RelayService {
     /// ephemeral port.
     pub fn observed_listen_addr(&self) -> Option<Multiaddr> {
         self.state.lock().ok()?.listen_addr.clone()
+    }
+
+    /// The shared observable state of the relay swarm.
+    ///
+    /// The client node writes the autonat-confirmed external address into it
+    /// (via [`RelaySwarmState::external_addr`]) so the relay swarm's advertised
+    /// address quality reflects the confirmed address.
+    pub fn shared_state(&self) -> Arc<Mutex<RelaySwarmState>> {
+        Arc::clone(&self.state)
+    }
+
+    /// The autonat-confirmed external address recorded into the shared state.
+    pub fn external_addr(&self) -> Option<Multiaddr> {
+        self.state.lock().ok()?.external_addr.clone()
     }
 
     /// Peers whose reservations were accepted on the relay swarm.
@@ -266,7 +288,8 @@ async fn relay_swarm_loop(
         transport,
         behaviour,
         peer_id,
-        libp2p::swarm::Config::with_tokio_executor(),
+        libp2p::swarm::Config::with_tokio_executor()
+            .with_idle_connection_timeout(Duration::from_secs(3600)),
     );
 
     let listen_addr: Multiaddr = match format!("/ip4/0.0.0.0/tcp/{}", port).parse() {

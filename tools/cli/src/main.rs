@@ -1898,6 +1898,7 @@ async fn run_node(node_config: NodeConfig) -> Result<(), Box<dyn std::error::Err
         bootstrap_fail_open: node_config.bootstrap_fail_open,
         relay_port: node_config.relay_port,
         relay_peer_id: Some(relay_peer_id),
+        relay_state: Some(relay_service.shared_state()),
         ..Default::default()
     };
 

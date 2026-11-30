@@ -62,7 +62,7 @@ pub use p2p::{
     NetworkConfig as P2PNetworkConfig, P2PCommand, P2PEvent, P2PHandle, P2PNode, QuDagRequest,
     QuDagResponse,
 };
-pub use relay_service::{RelayService, RelaySwarmConfig, DEFAULT_RELAY_PORT};
+pub use relay_service::{RelayService, RelaySwarmConfig, RelaySwarmState, DEFAULT_RELAY_PORT};
 pub use quantum_crypto::{
     MlKemCiphertext, MlKemPublicKey, MlKemSecretKey, MlKemSecurityLevel, QuantumKeyExchange,
     SharedSecret,
@@ -643,6 +643,6 @@ pub struct NetworkStats {
 }
 pub use circuit_breaker::{CircuitBreaker, CircuitState as CircuitBreakerState};
 pub use connection::{
-    ConnectionInfo, ConnectionManager, HealthStatistics, SecureConfig, SecureConnection,
-    TransportKeys, UnhealthyConnectionInfo,
+    ConnectionInfo, ConnectionManager, DhtConnectionLimit, EvictionResult, HealthStatistics,
+    SecureConfig, SecureConnection, TransportKeys, UnhealthyConnectionInfo,
 };

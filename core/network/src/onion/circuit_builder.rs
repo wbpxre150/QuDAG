@@ -25,6 +25,7 @@ use rand::Rng;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as TokioMutex;
+use tracing::warn;
 
 /// Bounds the wait for a cell response (bounded timeout, no unbounded waits).
 const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,6 +90,27 @@ impl CircuitBuilder {
             return Err(OnionError::RouteError(
                 "circuit requires at least 1 hop".into(),
             ));
+        }
+
+        // Phase 4b (connection hygiene): make room for the circuit hops
+        // before building, evicting the least-valuable DHT connections when
+        // the swarm has too few connections for the required hops.
+        let connected_count = self.p2p_handle.connected_peers().await.len();
+        if connected_count < num_hops {
+            let needed_slots = num_hops - connected_count;
+            match self.p2p_handle.evict_dht_connections(needed_slots).await {
+                Ok(result) => {
+                    if !result.met_target(needed_slots) {
+                        warn!(
+                            "DHT eviction freed {} slots, needed {}; proceeding anyway",
+                            result.evicted_count, needed_slots
+                        );
+                    }
+                }
+                Err(e) => {
+                    warn!("DHT eviction unavailable ({}); proceeding anyway", e);
+                }
+            }
         }
 
         // Hop selection: live directory nodes only (never dummies).
