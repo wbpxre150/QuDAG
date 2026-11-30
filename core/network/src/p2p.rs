@@ -1611,6 +1611,9 @@ impl P2PNode {
             relay::Event::ReservationReqDenied { src_peer_id, .. } => {
                 warn!("Relay reservation denied by peer {}", src_peer_id);
                 self.active_reservations.remove(&src_peer_id);
+                // Release the slot: a denied reservation must not consume the
+                // cap permanently, or a NAT'd node could never reserve again.
+                self.reserved_relay_peers.remove(&src_peer_id);
             }
             relay::Event::ReservationTimedOut { src_peer_id, .. } => {
                 warn!("Relay reservation timed out for peer {}", src_peer_id);

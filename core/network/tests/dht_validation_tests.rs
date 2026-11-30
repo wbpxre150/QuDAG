@@ -246,6 +246,20 @@ fn test_reject_cross_domain_record_planting() {
     assert_eq!(store.metrics().errors_by_category().get("domain_key_mismatch"), Some(&1));
     assert!(store.get(&planted_key).is_none());
 
+    // The stronger attack: relabel the signed record to b.dark WITHOUT
+    // re-signing, so the key check would pass. The domain is part of the
+    // signed bytes, so the signature no longer verifies and it is rejected.
+    let mut relabelled = record.clone();
+    relabelled.domain = "planted-b.dark".to_string();
+    let err = store
+        .put(Record::new(planted_key.clone(), dark_value(&relabelled)))
+        .unwrap_err();
+    assert!(matches!(err, libp2p::kad::store::Error::MaxRecords));
+    assert!(
+        store.get(&planted_key).is_none(),
+        "a relabelled record must never be stored"
+    );
+
     // Sanity: the same record under its own key is accepted.
     let a_key = record_key(&record);
     assert!(store.put(Record::new(a_key.clone(), dark_value(&record))).is_ok());

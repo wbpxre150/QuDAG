@@ -195,6 +195,13 @@ pub struct RelayService {
 impl RelayService {
     /// Create a RelayService, loading (or creating + persisting) the relay keypair.
     pub fn new(config: RelaySwarmConfig) -> Result<Self, Box<dyn Error>> {
+        if config.advertise_host.is_unspecified() {
+            return Err(format!(
+                "relay advertise_host must not be an unspecified address (got {})",
+                config.advertise_host
+            )
+            .into());
+        }
         let keypair = load_or_create_relay_keypair(&config.data_dir)?;
         let local_peer_id = LibP2PPeerId::from(keypair.public());
         let state = Arc::new(Mutex::new(RelaySwarmState::default()));
@@ -389,6 +396,13 @@ async fn relay_swarm_loop(
     // (that is exactly why the old relay was inert).
     let mut ready = false;
     loop {
+        // Check the shutdown flag at the top of every iteration: a fresh
+        // sleep future is created each loop, so a busy event stream would
+        // otherwise always win the select and `stop()` would join forever.
+        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            info!("relay swarm shutting down on request");
+            break;
+        }
         let event = tokio::select! {
             maybe_event = swarm.next() => match maybe_event {
                 Some(event) => event,

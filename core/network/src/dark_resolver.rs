@@ -171,6 +171,11 @@ impl DarkDomainRecord {
     /// Convert record to bytes for signing (excludes signature field)
     fn to_signable_bytes(&self) -> Result<Vec<u8>, DarkResolverError> {
         let mut hasher = Hasher::new();
+        // The domain is part of the signed material: without it, a validly
+        // signed record could be relabelled to another domain and planted at
+        // that domain's DHT key.
+        hasher.update(&(self.domain.len() as u32).to_le_bytes());
+        hasher.update(self.domain.as_bytes());
         hasher.update(&self.signing_public_key);
         hasher.update(&self.encryption_public_key);
         for addr in &self.addresses {
@@ -707,6 +712,16 @@ impl DarkResolver {
         domain: &str,
         record: DarkDomainRecord,
     ) -> Result<(), DarkResolverError> {
+        // The record must describe the domain being updated, otherwise a
+        // mismatched record would poison the local cache (lookup would then
+        // fail with DomainMismatch until restart).
+        if record.domain != domain {
+            return Err(DarkResolverError::DomainMismatch {
+                expected: domain.to_string(),
+                actual: record.domain.clone(),
+            });
+        }
+
         // Verify the new record's signature
         record.verify_signature()?;
 

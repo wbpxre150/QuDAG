@@ -27,14 +27,15 @@ impl P2PDhtAdapter {
 /// `block_in_place` panics on a current-thread runtime, so detect the flavour
 /// and return a proper error instead of taking the process down.
 fn require_multi_thread_runtime() -> Result<(), DarkResolverError> {
-    if tokio::runtime::Handle::current().runtime_flavor()
-        == tokio::runtime::RuntimeFlavor::CurrentThread
-    {
-        return Err(DarkResolverError::DhtError(
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => Ok(()),
+        Ok(_) => Err(DarkResolverError::DhtError(
             "P2PDhtAdapter requires a multi-thread tokio runtime (current-thread runtime cannot block_in_place)".to_string(),
-        ));
+        )),
+        Err(_) => Err(DarkResolverError::DhtError(
+            "P2PDhtAdapter requires an entered tokio runtime".to_string(),
+        )),
     }
-    Ok(())
 }
 
 impl DhtClient for P2PDhtAdapter {
