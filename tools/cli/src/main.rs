@@ -28,6 +28,8 @@ pub struct NodeConfig {
     pub bootstrap_server_keys: Vec<Vec<u8>>,
     /// Dev-only: continue with an empty list if all bootstrap servers fail
     pub bootstrap_fail_open: bool,
+    /// Relay-service listen port (the second swarm every node runs)
+    pub relay_port: u16,
 }
 
 /// Parse a pinned bootstrap-server key (hex or base64).
@@ -61,6 +63,10 @@ enum Commands {
         /// Port to listen on
         #[arg(short, long, default_value = "8000")]
         port: u16,
+
+        /// Relay-service listen port (the second swarm every node runs)
+        #[arg(long = "relay-port", default_value = "8001")]
+        relay_port: u16,
 
         /// Data directory
         #[arg(short, long)]
@@ -150,6 +156,10 @@ enum Commands {
         /// Dev-only opt-out of fail-closed bootstrap
         #[arg(long = "bootstrap-fail-open")]
         bootstrap_fail_open: bool,
+
+        /// Relay-service listen port (the second swarm every node runs)
+        #[arg(long = "relay-port", default_value = "8001")]
+        relay_port: u16,
     },
 
     /// Get node status
@@ -738,6 +748,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bootstrap_server,
             bootstrap_server_key,
             bootstrap_fail_open,
+            relay_port,
             background,
         } => {
             // Set log level
@@ -763,6 +774,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             servers: bootstrap_server,
                             keys: bootstrap_server_key,
                             fail_open: bootstrap_fail_open,
+                            relay_port,
                         },
                     )
                     .await?;
@@ -783,6 +795,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bootstrap_servers: bootstrap_server,
                     bootstrap_server_keys: parse_bootstrap_keys(&bootstrap_server_key)?,
                     bootstrap_fail_open,
+                    relay_port,
                 };
 
                 // Start the real node
@@ -858,6 +871,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bootstrap_server,
             bootstrap_server_key,
             bootstrap_fail_open,
+            relay_port,
         } => {
             // This is the actual node process that runs
             info!("Running QuDAG node process on port {}", port);
@@ -870,6 +884,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 bootstrap_servers: bootstrap_server,
                 bootstrap_server_keys: parse_bootstrap_keys(&bootstrap_server_key)?,
                 bootstrap_fail_open,
+                relay_port,
             };
 
             // Start the real node runner
@@ -1861,6 +1876,18 @@ async fn run_node(node_config: NodeConfig) -> Result<(), Box<dyn std::error::Err
         .await
         .map_err(|e| format!("Failed to create data directory: {}", e))?;
 
+    // Start the relay service alongside the client node
+    let relay_config = qudag_network::relay_service::RelaySwarmConfig {
+        data_dir: node_config.data_dir.clone(),
+        relay_port: node_config.relay_port,
+    };
+    let mut relay_service = qudag_network::relay_service::RelayService::new(relay_config)
+        .map_err(|e| format!("Failed to create relay service: {}", e))?;
+    relay_service
+        .start()
+        .map_err(|e| format!("Failed to start relay service: {}", e))?;
+    let relay_peer_id = relay_service.peer_id();
+
     // Create P2P network configuration
     let p2p_config = qudag_network::p2p::NetworkConfig {
         listen_addrs: vec![format!("/ip4/0.0.0.0/tcp/{}", node_config.network_port)],
@@ -1869,6 +1896,8 @@ async fn run_node(node_config: NodeConfig) -> Result<(), Box<dyn std::error::Err
         bootstrap_servers: node_config.bootstrap_servers.clone(),
         bootstrap_server_keys: node_config.bootstrap_server_keys.clone(),
         bootstrap_fail_open: node_config.bootstrap_fail_open,
+        relay_port: node_config.relay_port,
+        relay_peer_id: Some(relay_peer_id),
         ..Default::default()
     };
 
@@ -1884,6 +1913,9 @@ async fn run_node(node_config: NodeConfig) -> Result<(), Box<dyn std::error::Err
     println!("  Bootstrap servers: {:?}", node_config.bootstrap_servers);
     println!("  Bootstrap fail-open (dev-only): {}", node_config.bootstrap_fail_open);
     println!("  Max peers: {}", node_config.max_peers);
+    println!("  Relay Port: {}", node_config.relay_port);
+    println!("  Relay Peer: {}", relay_service.peer_id());
+    println!("  Relay: {}", relay_service.relay_multiaddr());
 
     println!("Creating P2P network configuration...");
 

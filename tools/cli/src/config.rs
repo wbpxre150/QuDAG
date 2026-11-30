@@ -27,6 +27,13 @@ pub struct NodeConfig {
     /// Dev-only: continue with an empty peer list if all servers are unreachable
     #[serde(default)]
     pub bootstrap_fail_open: bool,
+    /// Relay-service listen port (the second swarm every node runs)
+    #[serde(default = "default_relay_port")]
+    pub relay_port: u16,
+}
+
+fn default_relay_port() -> u16 {
+    8001
 }
 
 /// Extended node configuration for CLI
@@ -78,6 +85,7 @@ impl Default for NodeConfig {
             bootstrap_servers: Vec::new(),
             bootstrap_server_keys: Vec::new(),
             bootstrap_fail_open: false,
+            relay_port: 8001,
         }
     }
 }

@@ -33,6 +33,7 @@ pub enum NetworkBehaviourEvent {
     /// Boxed: `identify::Event` is several times larger than the other events
     Identify(Box<identify::Event>),
     Relay(relay::Event),
+    RelayClient(relay::client::Event),
     Dcutr(dcutr::Event),
     RequestResponse(request_response::Event<QuDagRequest, QuDagResponse>),
 }
@@ -84,6 +85,12 @@ impl From<relay::Event> for NetworkBehaviourEvent {
     }
 }
 
+impl From<relay::client::Event> for NetworkBehaviourEvent {
+    fn from(event: relay::client::Event) -> Self {
+        NetworkBehaviourEvent::RelayClient(event)
+    }
+}
+
 impl From<dcutr::Event> for NetworkBehaviourEvent {
     fn from(event: dcutr::Event) -> Self {
         NetworkBehaviourEvent::Dcutr(event)
@@ -107,7 +114,7 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, info, warn};
@@ -175,6 +182,12 @@ pub struct NetworkConfig {
     /// fetch does not abort startup (empty list is used instead).
     /// Defaults to **false** — fail closed.
     pub bootstrap_fail_open: bool,
+    /// Relay-service swarm listen port (the second swarm every node runs).
+    /// Defaults to 8001.
+    pub relay_port: u16,
+    /// PeerId of the node's relay swarm (its own persisted identity), when the
+    /// relay service is running alongside this client node.
+    pub relay_peer_id: Option<LibP2PPeerId>,
 }
 
 impl Default for NetworkConfig {
@@ -203,6 +216,8 @@ impl Default for NetworkConfig {
             bootstrap_servers: vec![],
             bootstrap_server_keys: vec![],
             bootstrap_fail_open: false,
+            relay_port: crate::relay_service::DEFAULT_RELAY_PORT,
+            relay_peer_id: None,
         }
     }
 }
@@ -269,6 +284,8 @@ pub struct NetworkBehaviourImpl {
     pub identify: identify::Behaviour,
     /// Relay for NAT traversal
     pub relay: relay::Behaviour,
+    /// Relay client behaviour: outbound reservations/circuits (`/p2p-circuit`)
+    pub relay_client: relay::client::Behaviour,
     /// Direct connection upgrade through relay
     pub dcutr: dcutr::Behaviour,
     /// Request-response protocol for custom messages
@@ -405,8 +422,19 @@ pub enum P2PEvent {
     },
     /// Routing table updated
     RoutingTableUpdated,
+    /// Relay circuit accepted (server side) for a pair of peers
+    RelayCircuitOpened {
+        src_peer_id: LibP2PPeerId,
+        dst_peer_id: LibP2PPeerId,
+    },
 }
 
+/// Bookkeeping for an active relay circuit.
+#[derive(Debug, Clone)]
+pub struct CircuitInfo {
+    /// When the circuit was accepted (server side)
+    pub connected_at: Instant,
+}
 /// Main P2P network node implementation
 pub struct P2PNode {
     /// Local peer ID
@@ -455,6 +483,12 @@ pub struct P2PNode {
     app_response_forwarder_rx: mpsc::UnboundedReceiver<(u64, QuDagResponse)>,
     /// Monotonic id for the pending app-response map
     next_app_response_id: u64,
+    /// Active reservations (server side): relay peer -> accepted at
+    active_reservations: HashMap<LibP2PPeerId, Instant>,
+    /// Active circuits (server side): (src, dst) -> circuit info
+    active_circuits: HashMap<(LibP2PPeerId, LibP2PPeerId), CircuitInfo>,
+    /// Relay swarms we have already reserved a circuit on (client side)
+    reserved_relay_peers: HashSet<LibP2PPeerId>,
     // Message chunker for large messages (disabled for initial release)
     // message_chunker: MessageChunker,
 }
@@ -741,7 +775,7 @@ impl P2PNode {
         info!("Local peer ID: {}", local_peer_id);
 
         // Build the transport
-        let transport = build_transport(&local_key, &config)?;
+        let (transport, relay_client) = build_transport(&local_key, local_peer_id, &config)?;
 
         // Set up Kademlia DHT
         let validation_config = ValidationConfig {
@@ -810,6 +844,7 @@ impl P2PNode {
             ping,
             identify,
             relay,
+            relay_client,
             dcutr,
             request_response,
         };
@@ -904,6 +939,9 @@ impl P2PNode {
             app_response_forwarder_tx,
             app_response_forwarder_rx,
             next_app_response_id: 0,
+            active_reservations: HashMap::new(),
+            active_circuits: HashMap::new(),
+            reserved_relay_peers: HashSet::new(),
             // message_chunker,
         };
 
@@ -916,6 +954,19 @@ impl P2PNode {
         for addr_str in &self.config.listen_addrs {
             let addr: Multiaddr = addr_str.parse()?;
             self.swarm.listen_on(addr)?;
+        }
+
+        // Publish our own relay multiaddr into Kademlia so peers can find
+        // relays without a privileged relay set.
+        if let Some(relay_peer_id) = self.config.relay_peer_id {
+            let relay_addr = Multiaddr::empty()
+                .with(Protocol::Ip4(std::net::Ipv4Addr::LOCALHOST))
+                .with(Protocol::Tcp(self.config.relay_port))
+                .with(Protocol::P2p(relay_peer_id));
+            self.swarm
+                .behaviour_mut()
+                .kademlia
+                .add_address(&relay_peer_id, relay_addr);
         }
 
         // Fetch bootstrap peers from the configured bootstrap servers BEFORE
@@ -1107,6 +1158,9 @@ impl P2PNode {
             NetworkBehaviourEvent::Relay(relay_event) => {
                 self.handle_relay_event(relay_event).await?;
             }
+            NetworkBehaviourEvent::RelayClient(relay_client_event) => {
+                self.handle_relay_client_event(relay_client_event).await?;
+            }
             NetworkBehaviourEvent::Dcutr(dcutr_event) => {
                 self.handle_dcutr_event(dcutr_event).await?;
             }
@@ -1283,11 +1337,52 @@ impl P2PNode {
                 );
 
                 // Add observed addresses to Kademlia
-                for addr in info.listen_addrs {
+                for addr in &info.listen_addrs {
                     self.swarm
                         .behaviour_mut()
                         .kademlia
-                        .add_address(&peer_id, addr);
+                        .add_address(&peer_id, addr.clone());
+                }
+
+                // When a peer advertises a relay multiaddr (an address on the
+                // configured relay port), reserve a circuit on it via the
+                // relay client — the relay transport initiates the reservation.
+                if !self.reserved_relay_peers.contains(&peer_id) {
+                    // Pick the loopback addr if present, otherwise the first
+                    // matching addr. One reservation per relay (per peer id).
+                    let mut best: Option<&Multiaddr> = None;
+                    for addr in &info.listen_addrs {
+                        let port = addr.iter().find_map(|p| match p {
+                            Protocol::Tcp(port) => Some(port),
+                            _ => None,
+                        });
+                        if port != Some(self.config.relay_port) {
+                            continue;
+                        }
+                        let is_loopback = addr.iter().any(|p| match p {
+                            Protocol::Ip4(a) => a.is_loopback(),
+                            Protocol::Ip6(a) => a.is_loopback(),
+                            _ => false,
+                        });
+                        best = match (best, is_loopback) {
+                            (None, _) => Some(addr),
+                            (Some(_), true) => Some(addr),
+                            (Some(existing), false) => Some(existing),
+                        };
+                    }
+                    if let Some(best) = best {
+                        let mut circuit_addr = best.clone();
+                        circuit_addr.push(Protocol::P2p(peer_id));
+                        circuit_addr.push(Protocol::P2pCircuit);
+                        match self.swarm.listen_on(circuit_addr.clone()) {
+                            Ok(_listener_id) => {
+                                self.reserved_relay_peers.insert(peer_id);
+                            }
+                            Err(e) => {
+                                warn!("Failed to reserve circuit on relay {}: {}", circuit_addr, e);
+                            }
+                        }
+                    }
                 }
             }
             identify::Event::Sent { .. } => {}
@@ -1307,6 +1402,7 @@ impl P2PNode {
                 renewed,
                 ..
             } => {
+                self.active_reservations.insert(src_peer_id, Instant::now());
                 info!(
                     "Relay reservation accepted from peer {}: renewed={}",
                     src_peer_id, renewed
@@ -1314,9 +1410,39 @@ impl P2PNode {
             }
             relay::Event::ReservationReqDenied { src_peer_id, .. } => {
                 warn!("Relay reservation denied by peer {}", src_peer_id);
+                self.active_reservations.remove(&src_peer_id);
             }
             relay::Event::ReservationTimedOut { src_peer_id, .. } => {
                 warn!("Relay reservation timed out for peer {}", src_peer_id);
+                self.active_reservations.remove(&src_peer_id);
+            }
+            relay::Event::ReservationClosed { src_peer_id } => {
+                debug!("Relay reservation closed for peer {}", src_peer_id);
+                self.active_reservations.remove(&src_peer_id);
+            }
+            #[allow(deprecated)]
+            relay::Event::ReservationReqAcceptFailed { src_peer_id, .. } => {
+                debug!("Relay reservation accept failed for peer {}", src_peer_id);
+            }
+            #[allow(deprecated)]
+            relay::Event::ReservationReqDenyFailed { src_peer_id, .. } => {
+                debug!("Relay reservation deny failed for peer {}", src_peer_id);
+            }
+            relay::Event::CircuitReqAccepted {
+                src_peer_id,
+                dst_peer_id,
+            } => {
+                self.active_circuits.insert(
+                    (src_peer_id, dst_peer_id),
+                    CircuitInfo {
+                        connected_at: Instant::now(),
+                    },
+                );
+                info!("Relay circuit accepted from {} to {}", src_peer_id, dst_peer_id);
+                self.event_tx.send(P2PEvent::RelayCircuitOpened {
+                    src_peer_id,
+                    dst_peer_id,
+                })?;
             }
             #[allow(deprecated)]
             relay::Event::CircuitReqAcceptFailed {
@@ -1339,11 +1465,28 @@ impl P2PNode {
                     src_peer_id, dst_peer_id
                 );
             }
+            #[allow(deprecated)]
+            relay::Event::CircuitReqDenyFailed {
+                src_peer_id,
+                dst_peer_id,
+                ..
+            } => {
+                debug!("Relay circuit deny failed from {} to {}", src_peer_id, dst_peer_id);
+            }
+            #[allow(deprecated)]
+            relay::Event::CircuitReqOutboundConnectFailed {
+                src_peer_id,
+                dst_peer_id,
+                ..
+            } => {
+                debug!("Relay outbound connect failed from {} to {}", src_peer_id, dst_peer_id);
+            }
             relay::Event::CircuitClosed {
                 src_peer_id,
                 dst_peer_id,
                 error,
             } => {
+                self.active_circuits.remove(&(src_peer_id, dst_peer_id));
                 if let Some(error) = error {
                     warn!(
                         "Circuit closed between {} and {}: {:?}",
@@ -1353,14 +1496,35 @@ impl P2PNode {
                     debug!("Circuit closed between {} and {}", src_peer_id, dst_peer_id);
                 }
             }
-            // Handle other relay events
-            _ => {
-                debug!("Unhandled relay event: {:?}", event);
+            relay::Event::StatusChanged { status } => {
+                info!("Relay advertisement status changed to {:?}", status);
             }
         }
         Ok(())
     }
 
+    /// Handle relay client events (outbound reservations/circuits on peer relays)
+    async fn handle_relay_client_event(
+        &mut self,
+        event: relay::client::Event,
+    ) -> Result<(), Box<dyn Error>> {
+        match event {
+            relay::client::Event::ReservationReqAccepted {
+                relay_peer_id,
+                renewal,
+                ..
+            } => {
+                info!("Relay client reservation accepted via relay {}: renewal={}", relay_peer_id, renewal);
+            }
+            relay::client::Event::OutboundCircuitEstablished { relay_peer_id, .. } => {
+                info!("Relay client outbound circuit established via relay {}", relay_peer_id);
+            }
+            relay::client::Event::InboundCircuitEstablished { src_peer_id, .. } => {
+                info!("Relay client inbound circuit established from {}", src_peer_id);
+            }
+        }
+        Ok(())
+    }
     /// Handle DCUTR events
     async fn handle_dcutr_event(&mut self, event: dcutr::Event) -> Result<(), Box<dyn Error>> {
         let dcutr::Event {
@@ -2022,14 +2186,16 @@ impl P2PNode {
     }
 }
 
+/// Boxed network transport: each connection yields `(PeerId, yamux muxer)`.
+type NetworkTransport = Boxed<(LibP2PPeerId, StreamMuxerBox)>;
+
 /// Build the transport layer with multiple protocol support
 fn build_transport(
     local_key: &Keypair,
+    local_peer_id: LibP2PPeerId,
     config: &NetworkConfig,
-) -> Result<Boxed<(LibP2PPeerId, StreamMuxerBox)>, Box<dyn Error>> {
+) -> Result<(NetworkTransport, relay::client::Behaviour), Box<dyn Error>> {
     let noise = noise::Config::new(local_key)?;
-
-    let yamux_config = yamux::Config::default();
 
     // Build base TCP transport
     let tcp = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true));
@@ -2041,7 +2207,7 @@ fn build_transport(
     let base_transport = tcp.or_transport(memory);
 
     // Add WebSocket support if enabled
-    let transport: Boxed<(LibP2PPeerId, StreamMuxerBox)> = if config.enable_websocket {
+    let base: Boxed<(LibP2PPeerId, StreamMuxerBox)> = if config.enable_websocket {
         let ws = websocket::Config::new(tcp::tokio::Transport::new(
             tcp::Config::default().nodelay(true),
         ));
@@ -2049,19 +2215,37 @@ fn build_transport(
             .or_transport(ws)
             .upgrade(upgrade::Version::V1)
             .authenticate(noise)
-            .multiplex(yamux_config)
+            .multiplex(yamux::Config::default())
             .timeout(Duration::from_secs(20))
             .boxed()
     } else {
         base_transport
             .upgrade(upgrade::Version::V1)
             .authenticate(noise)
-            .multiplex(yamux_config)
+            .multiplex(yamux::Config::default())
             .timeout(Duration::from_secs(20))
             .boxed()
     };
 
-    Ok(transport)
+    // Relay client transport: handles relayed multiaddrs (`/p2p-circuit`), e.g.
+    // reservations on a peer's relay swarm. The paired `relay::client::Behaviour`
+    // must be installed alongside this transport, otherwise the transport's
+    // channel backs up and reservations never complete.
+    let (relay_transport, relay_client) = relay::client::new(local_peer_id);
+    let relay_noise = noise::Config::new(local_key)?;
+    let relay_transport = relay_transport
+        .upgrade(upgrade::Version::V1Lazy)
+        .authenticate(relay_noise)
+        .multiplex(yamux::Config::default())
+        .map(|(p, c), _| (p, StreamMuxerBox::new(c)))
+        .boxed();
+
+    let transport = relay_transport
+        .or_transport(base)
+        .map(|either, _| either.into_inner())
+        .boxed();
+
+    Ok((transport, relay_client))
 }
 
 /// Extract peer ID from multiaddr if present

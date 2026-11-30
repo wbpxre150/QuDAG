@@ -61,7 +61,7 @@ impl Default for NodeManagerConfig {
 }
 
 /// Bootstrap flags threaded through the background daemon spawn.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct BootstrapFlags {
     /// Bootstrap server URLs to query at startup
     pub servers: Vec<String>,
@@ -69,6 +69,19 @@ pub struct BootstrapFlags {
     pub keys: Vec<String>,
     /// Dev-only: continue with an empty peer list if all servers are unreachable
     pub fail_open: bool,
+    /// Relay-service listen port threaded through the background daemon spawn
+    pub relay_port: u16,
+}
+
+impl Default for BootstrapFlags {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            keys: Vec::new(),
+            fail_open: false,
+            relay_port: 8001,
+        }
+    }
 }
 
 /// Node process manager
@@ -122,6 +135,7 @@ impl NodeManager {
             servers: bootstrap_servers,
             keys: bootstrap_server_keys,
             fail_open: bootstrap_fail_open,
+            relay_port,
         } = bootstrap;
         // Check if already running
         if self.is_running().await {
@@ -145,6 +159,7 @@ impl NodeManager {
                 config.bootstrap_servers = bootstrap_servers.clone();
                 config.bootstrap_server_keys = bootstrap_server_keys.clone();
                 config.bootstrap_fail_open = bootstrap_fail_open;
+                config.relay_port = relay_port;
                 Ok(())
             })
             .await?;
@@ -166,6 +181,8 @@ impl NodeManager {
         cmd.arg("run-node")
             .arg("--port")
             .arg(port.to_string())
+            .arg("--relay-port")
+            .arg(relay_port.to_string())
             .arg("--data-dir")
             .arg(data_dir.display().to_string());
 
@@ -283,7 +300,7 @@ impl NodeManager {
         info!("Restarting node...");
 
         // Get current configuration
-        let (port, data_dir, peers, bootstrap_servers, bootstrap_server_keys, bootstrap_fail_open) = if let Some(state) = self.state.read().await.as_ref() {
+        let (port, data_dir, peers, bootstrap_servers, bootstrap_server_keys, bootstrap_fail_open, relay_port) = if let Some(state) = self.state.read().await.as_ref() {
             let config = self.config_manager.load_config().await?;
             (
                 Some(state.port),
@@ -292,6 +309,7 @@ impl NodeManager {
                 config.bootstrap_servers,
                 config.bootstrap_server_keys,
                 config.bootstrap_fail_open,
+                config.relay_port,
             )
         } else {
             return Err(anyhow!("No node is currently running"));
@@ -313,6 +331,7 @@ impl NodeManager {
                 servers: bootstrap_servers,
                 keys: bootstrap_server_keys,
                 fail_open: bootstrap_fail_open,
+                relay_port,
             },
         )
         .await?;

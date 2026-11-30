@@ -119,6 +119,9 @@ pub struct NodeRunnerConfig {
 
     /// Node shutdown timeout
     pub shutdown_timeout: Duration,
+
+    /// Data directory for the relay keypair (`<data-dir>/relay_keypair.bin`)
+    pub data_dir: std::path::PathBuf,
 }
 
 impl Default for NodeRunnerConfig {
@@ -129,6 +132,7 @@ impl Default for NodeRunnerConfig {
             max_dag_concurrent: 100,
             enable_dark_resolver: true,
             shutdown_timeout: Duration::from_secs(30),
+            data_dir: std::path::PathBuf::from("./data"),
         }
     }
 }
@@ -170,6 +174,9 @@ pub struct NodeRunner {
 
     /// Node state
     is_running: Arc<RwLock<bool>>,
+
+    /// Relay service (second swarm) started alongside the client node
+    relay_service: Option<qudag_network::relay_service::RelayService>,
 }
 
 impl NodeRunner {
@@ -192,6 +199,7 @@ impl NodeRunner {
             event_rx: Some(event_rx),
             shutdown_tx: None,
             is_running: Arc::new(RwLock::new(false)),
+            relay_service: None,
         }
     }
 
@@ -199,8 +207,23 @@ impl NodeRunner {
     async fn initialize_components(&mut self) -> Result<(), NodeRunnerError> {
         info!("Initializing node components...");
 
-        // Initialize P2P node
-        let (mut p2p_node, p2p_handle) = P2PNode::new(self.config.p2p_config.clone())
+        // Start the relay service alongside the client node
+        let relay_config = qudag_network::relay_service::RelaySwarmConfig {
+            data_dir: self.config.data_dir.clone(),
+            relay_port: self.config.p2p_config.relay_port,
+        };
+        let mut relay_service = qudag_network::relay_service::RelayService::new(relay_config)
+            .map_err(|e| NodeRunnerError::NetworkError(e.to_string()))?;
+        relay_service
+            .start()
+            .map_err(|e| NodeRunnerError::NetworkError(e.to_string()))?;
+        let relay_peer_id = relay_service.peer_id();
+        self.relay_service = Some(relay_service);
+
+        // Initialize P2P node (with the relay service's PeerId threaded through)
+        let mut p2p_config = self.config.p2p_config.clone();
+        p2p_config.relay_peer_id = Some(relay_peer_id);
+        let (mut p2p_node, p2p_handle) = P2PNode::new(p2p_config)
             .await
             .map_err(|e| NodeRunnerError::NetworkError(e.to_string()))?;
 
