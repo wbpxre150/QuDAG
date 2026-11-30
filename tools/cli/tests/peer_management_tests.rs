@@ -5,9 +5,8 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-use tempfile::TempDir;
 use tokio::sync::RwLock;
 
 /// Mock peer information for testing
@@ -35,6 +34,7 @@ enum PeerStatus {
 struct MockPeerManager {
     peers: Arc<RwLock<HashMap<String, MockPeerInfo>>>,
     max_peers: usize,
+    #[allow(dead_code)]
     auto_disconnect: bool,
 }
 
@@ -110,6 +110,7 @@ impl MockPeerManager {
         peers.values().cloned().collect()
     }
 
+    #[allow(dead_code)]
     async fn get_peer(&self, peer_id: &str) -> Option<MockPeerInfo> {
         let peers = self.peers.read().await;
         peers.get(peer_id).cloned()
@@ -118,12 +119,12 @@ impl MockPeerManager {
     fn validate_address(address: &str) -> bool {
         // Check various address formats
         // IPv4:port
-        if let Ok(_) = address.parse::<std::net::SocketAddrV4>() {
+        if address.parse::<std::net::SocketAddrV4>().is_ok() {
             return true;
         }
 
         // IPv6:port
-        if let Ok(_) = address.parse::<std::net::SocketAddrV6>() {
+        if address.parse::<std::net::SocketAddrV6>().is_ok() {
             return true;
         }
 
@@ -162,7 +163,7 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_list_empty() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "list"])
+        cmd.args(["peer", "list"])
             .assert()
             .success()
             .stdout(predicate::str::contains("No peers currently connected"));
@@ -177,18 +178,18 @@ mod tests {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
 
         // First add some peers (this will fail in RED phase)
-        cmd.args(&["peer", "add", "192.168.1.100:8000"])
+        cmd.args(["peer", "add", "192.168.1.100:8000"])
             .assert()
             .success();
 
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "example.com:8001"])
+        cmd.args(["peer", "add", "example.com:8001"])
             .assert()
             .success();
 
         // Now list peers
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "list"])
+        cmd.args(["peer", "list"])
             .assert()
             .success()
             .stdout(predicate::str::contains("Connected Peers:"))
@@ -204,7 +205,7 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_list_json_format() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "list", "--format", "json"])
+        cmd.args(["peer", "list", "--format", "json"])
             .assert()
             .success()
             .stdout(predicate::str::is_match(r#"\{"peers":\s*\[\]\}"#).unwrap());
@@ -215,7 +216,7 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_add_ipv4() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "192.168.1.100:8000"])
+        cmd.args(["peer", "add", "192.168.1.100:8000"])
             .assert()
             .success()
             .stdout(predicate::str::contains("Adding peer: 192.168.1.100:8000"))
@@ -227,7 +228,7 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_add_ipv6() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "[2001:db8::1]:8000"])
+        cmd.args(["peer", "add", "[2001:db8::1]:8000"])
             .assert()
             .success()
             .stdout(predicate::str::contains("Adding peer: [2001:db8::1]:8000"))
@@ -239,7 +240,7 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_add_domain() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "node1.qudag.network:8000"])
+        cmd.args(["peer", "add", "node1.qudag.network:8000"])
             .assert()
             .success()
             .stdout(predicate::str::contains(
@@ -253,7 +254,7 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_add_onion() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "3g2upl4pq6kufc4m.onion:8000"])
+        cmd.args(["peer", "add", "3g2upl4pq6kufc4m.onion:8000"])
             .assert()
             .success()
             .stdout(predicate::str::contains(
@@ -269,7 +270,7 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_add_dark_address() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "mynode.dark"])
+        cmd.args(["peer", "add", "mynode.dark"])
             .assert()
             .success()
             .stdout(predicate::str::contains("Adding peer: mynode.dark"))
@@ -282,7 +283,7 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_add_invalid_address() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "invalid-address"])
+        cmd.args(["peer", "add", "invalid-address"])
             .assert()
             .failure()
             .stderr(predicate::str::contains(
@@ -295,7 +296,7 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_add_missing_port() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "192.168.1.100"])
+        cmd.args(["peer", "add", "192.168.1.100"])
             .assert()
             .failure()
             .stderr(predicate::str::contains("Error: Port number required"));
@@ -306,7 +307,7 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_add_invalid_port() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "192.168.1.100:99999"])
+        cmd.args(["peer", "add", "192.168.1.100:99999"])
             .assert()
             .failure()
             .stderr(predicate::str::contains("Error: Invalid port number"));
@@ -317,13 +318,13 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_add_duplicate() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "192.168.1.100:8000"])
+        cmd.args(["peer", "add", "192.168.1.100:8000"])
             .assert()
             .success();
 
         // Try to add the same peer again
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "192.168.1.100:8000"])
+        cmd.args(["peer", "add", "192.168.1.100:8000"])
             .assert()
             .failure()
             .stderr(predicate::str::contains("Error: Peer already connected"));
@@ -336,14 +337,14 @@ mod tests {
         // Add peers up to the limit (assuming limit is 50)
         for i in 1..=50 {
             let mut cmd = Command::cargo_bin("qudag").unwrap();
-            cmd.args(&["peer", "add", &format!("192.168.1.{}:8000", i)])
+            cmd.args(["peer", "add", &format!("192.168.1.{}:8000", i)])
                 .assert()
                 .success();
         }
 
         // Try to add one more
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "192.168.1.51:8000"])
+        cmd.args(["peer", "add", "192.168.1.51:8000"])
             .assert()
             .failure()
             .stderr(predicate::str::contains(
@@ -358,7 +359,7 @@ mod tests {
         // First add a peer
         let mut cmd = Command::cargo_bin("qudag").unwrap();
         let output = cmd
-            .args(&["peer", "add", "192.168.1.100:8000"])
+            .args(["peer", "add", "192.168.1.100:8000"])
             .output()
             .unwrap();
 
@@ -373,7 +374,7 @@ mod tests {
 
         // Now remove the peer
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "remove", peer_id])
+        cmd.args(["peer", "remove", peer_id])
             .assert()
             .success()
             .stdout(predicate::str::contains("Removing peer:"))
@@ -386,7 +387,7 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_remove_by_address() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "remove", "192.168.1.100:8000"])
+        cmd.args(["peer", "remove", "192.168.1.100:8000"])
             .assert()
             .success()
             .stdout(predicate::str::contains(
@@ -400,7 +401,7 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_remove_nonexistent() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "remove", "nonexistent_peer_id"])
+        cmd.args(["peer", "remove", "nonexistent_peer_id"])
             .assert()
             .failure()
             .stderr(predicate::str::contains("Error: Peer not found"));
@@ -412,13 +413,13 @@ mod tests {
     fn test_peer_remove_with_active_connections() {
         // Add a peer and simulate active data transfer
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "192.168.1.100:8000"])
+        cmd.args(["peer", "add", "192.168.1.100:8000"])
             .assert()
             .success();
 
         // Remove with --force flag
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "remove", "192.168.1.100:8000", "--force"])
+        cmd.args(["peer", "remove", "192.168.1.100:8000", "--force"])
             .assert()
             .success()
             .stdout(predicate::str::contains("Force disconnecting peer"))
@@ -437,7 +438,7 @@ mod tests {
         for i in 0..10 {
             tasks.spawn(async move {
                 let mut cmd = Command::cargo_bin("qudag").unwrap();
-                cmd.args(&["peer", "add", &format!("192.168.1.{}:8000", i)])
+                cmd.args(["peer", "add", &format!("192.168.1.{}:8000", i)])
                     .assert()
                     .success()
             });
@@ -447,7 +448,7 @@ mod tests {
         for _ in 0..5 {
             tasks.spawn(async {
                 let mut cmd = Command::cargo_bin("qudag").unwrap();
-                cmd.args(&["peer", "list"]).assert().success()
+                cmd.args(["peer", "list"]).assert().success()
             });
         }
 
@@ -458,7 +459,7 @@ mod tests {
 
         // Verify final state
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "list"])
+        cmd.args(["peer", "list"])
             .assert()
             .success()
             .stdout(predicate::str::contains("Connected Peers:"));
@@ -472,15 +473,15 @@ mod tests {
 
         // Add peer
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", address]).assert().success();
+        cmd.args(["peer", "add", address]).assert().success();
 
         // Remove peer
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "remove", address]).assert().success();
+        cmd.args(["peer", "remove", address]).assert().success();
 
         // Add peer again
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", address])
+        cmd.args(["peer", "add", address])
             .assert()
             .success()
             .stdout(predicate::str::contains("Successfully connected to peer"));
@@ -494,14 +495,14 @@ mod tests {
 
         // Ban a peer
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "ban", address])
+        cmd.args(["peer", "ban", address])
             .assert()
             .success()
             .stdout(predicate::str::contains("Peer banned:"));
 
         // Try to add banned peer
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", address])
+        cmd.args(["peer", "add", address])
             .assert()
             .failure()
             .stderr(predicate::str::contains("Error: Peer is banned"));
@@ -513,13 +514,13 @@ mod tests {
     fn test_peer_stats() {
         // Add a peer first
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "192.168.1.100:8000"])
+        cmd.args(["peer", "add", "192.168.1.100:8000"])
             .assert()
             .success();
 
         // Get peer statistics
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "stats", "192.168.1.100:8000"])
+        cmd.args(["peer", "stats", "192.168.1.100:8000"])
             .assert()
             .success()
             .stdout(predicate::str::contains("Peer Statistics"))
@@ -535,13 +536,13 @@ mod tests {
     #[ignore = "drives the real binary with live STUN/LAN peers and asserts a peer CLI spec the binary does not implement; quarantined, see ruvnet/QuDAG#41"]
     fn test_peer_list_filter_by_status() {
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "list", "--status", "connected"])
+        cmd.args(["peer", "list", "--status", "connected"])
             .assert()
             .success()
             .stdout(predicate::str::contains("Connected Peers:"));
 
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "list", "--status", "disconnected"])
+        cmd.args(["peer", "list", "--status", "disconnected"])
             .assert()
             .success()
             .stdout(predicate::str::contains("Disconnected Peers:"));
@@ -553,7 +554,7 @@ mod tests {
     async fn test_peer_timeout() {
         // Add a peer
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "192.168.1.100:8000", "--timeout", "5"])
+        cmd.args(["peer", "add", "192.168.1.100:8000", "--timeout", "5"])
             .assert()
             .success()
             .stdout(predicate::str::contains(
@@ -565,7 +566,7 @@ mod tests {
 
         // Check peer status
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "list"])
+        cmd.args(["peer", "list"])
             .assert()
             .success()
             .stdout(predicate::str::contains("Status: Disconnected (timeout)"));
@@ -587,7 +588,7 @@ mod tests {
         .unwrap();
 
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&["peer", "add", "--file", peer_file.path().to_str().unwrap()])
+        cmd.args(["peer", "add", "--file", peer_file.path().to_str().unwrap()])
             .assert()
             .success()
             .stdout(predicate::str::contains("Adding 4 peers from file"))
@@ -602,7 +603,7 @@ mod tests {
         let export_file = tempfile::NamedTempFile::new().unwrap();
 
         let mut cmd = Command::cargo_bin("qudag").unwrap();
-        cmd.args(&[
+        cmd.args([
             "peer",
             "export",
             "--output",

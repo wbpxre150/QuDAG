@@ -387,7 +387,7 @@ mod tests {
     #[tokio::test]
     async fn test_startup_optimizer() {
         let optimizer = StartupOptimizer::new();
-        let resources = optimizer.initialize().await.unwrap();
+        let _resources = optimizer.initialize().await.unwrap();
         assert!(optimizer.get_startup_time() < Duration::from_millis(500));
     }
 

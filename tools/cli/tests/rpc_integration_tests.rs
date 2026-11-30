@@ -169,8 +169,6 @@ async fn test_concurrent_rpc_requests() -> Result<()> {
 
 #[cfg(test)]
 mod address_validation_tests {
-    use super::*;
-
     fn is_valid_peer_address(address: &str) -> bool {
         // Copy the validation logic from commands.rs for testing
         if let Some((host, port_str)) = address.rsplit_once(':') {

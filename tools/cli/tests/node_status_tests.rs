@@ -5,9 +5,6 @@
 
 use anyhow::Result;
 use mockall::{automock, predicate::*};
-use serde_json::json;
-use std::time::Duration;
-use tokio::time::timeout;
 
 // =============================================================================
 // FAILING TESTS - RED PHASE OF TDD
@@ -59,7 +56,7 @@ mod command_parsing_tests {
     #[test]
     fn test_output_format_variants() {
         // Test that all expected output formats exist
-        let formats = vec![OutputFormat::Text, OutputFormat::Json, OutputFormat::Table];
+        let formats = [OutputFormat::Text, OutputFormat::Json, OutputFormat::Table];
 
         assert_eq!(formats.len(), 3);
 
@@ -78,7 +75,7 @@ mod command_parsing_tests {
                 port,
                 ..Default::default()
             };
-            assert!(args.port > 0 && args.port <= 65535);
+            assert!(args.port > 0);
         }
     }
 
@@ -411,7 +408,7 @@ mod output_format_tests {
     #[test]
     #[should_panic]
     fn test_format_status_as_text_not_implemented() {
-        let args = StatusArgs {
+        let _args = StatusArgs {
             format: OutputFormat::Text,
             ..Default::default()
         };
@@ -423,7 +420,7 @@ mod output_format_tests {
     #[test]
     #[should_panic]
     fn test_format_status_as_table_not_implemented() {
-        let args = StatusArgs {
+        let _args = StatusArgs {
             format: OutputFormat::Table,
             ..Default::default()
         };
@@ -441,10 +438,10 @@ mod output_format_tests {
             ("table", OutputFormat::Table),
         ];
 
-        for (format_str, expected_format) in format_strings {
+        for (format_str, _expected_format) in format_strings {
             // This comparison will fail until we implement proper parsing
             // but defines the expected behavior
-            assert_eq!(format_str.len() > 0, true);
+            assert!(!format_str.is_empty());
 
             // The actual parsing function will be implemented in GREEN phase
             let _parsed_format = match format_str {
@@ -585,6 +582,7 @@ mod property_tests {
     // Property test stubs - will be implemented with proptest in GREEN phase
 
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons, unused_comparisons)]
     fn test_uptime_always_non_negative() {
         // Property: Node uptime should always be >= 0
         let uptimes = vec![0, 1, 3600, 86400, 86400 * 365];
@@ -726,7 +724,7 @@ mod e2e_tests {
         assert_eq!(args.port, 9000u16);
         assert_eq!(args.format, OutputFormat::Table);
         assert_eq!(args.timeout_seconds, 60u64);
-        assert_eq!(args.verbose, true);
+        assert!(args.verbose);
     }
 }
 

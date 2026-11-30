@@ -1,6 +1,5 @@
 use qudag_cli::node_manager::{NodeManager, NodeManagerConfig};
 use tempfile::TempDir;
-use tokio;
 
 #[tokio::test]
 async fn test_node_manager_creation() {

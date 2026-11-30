@@ -1,7 +1,5 @@
 use qudag_cli::peer_manager::{PeerManager, PeerManagerConfig};
-use std::path::PathBuf;
 use tempfile::TempDir;
-use tokio;
 
 #[tokio::test]
 async fn test_peer_manager_initialization() {

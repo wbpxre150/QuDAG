@@ -453,18 +453,15 @@ mod tests {
         assert_eq!(metrics.async_task_metrics.completed_tasks, 1);
     }
 
+    type BoxedTask = std::pin::Pin<Box<
+        dyn std::future::Future<
+            Output = Result<i32, Box<dyn std::error::Error + Send + Sync>>,
+        > + Send,
+    >>;
+
     #[tokio::test]
     async fn test_async_optimizer() {
-        use std::pin::Pin;
-        let tasks: Vec<
-            Pin<
-                Box<
-                    dyn std::future::Future<
-                            Output = Result<i32, Box<dyn std::error::Error + Send + Sync>>,
-                        > + Send,
-                >,
-            >,
-        > = vec![
+        let tasks: Vec<BoxedTask> = vec![
             Box::pin(async { Ok::<i32, Box<dyn std::error::Error + Send + Sync>>(1) }),
             Box::pin(async { Ok::<i32, Box<dyn std::error::Error + Send + Sync>>(2) }),
             Box::pin(async { Ok::<i32, Box<dyn std::error::Error + Send + Sync>>(3) }),

@@ -625,6 +625,24 @@ pub struct NodeStatus {
     pub last_health_check: Option<u64>,
 }
 
+/// Wait for SIGTERM or SIGINT (Unix) / Ctrl-C (other platforms).
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() -> std::io::Result<&'static str> {
+    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+    let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())?;
+    tokio::select! {
+        _ = sigterm.recv() => Ok("SIGTERM"),
+        _ = sigint.recv() => Ok("SIGINT"),
+    }
+}
+
+/// Wait for SIGTERM or SIGINT (Unix) / Ctrl-C (other platforms).
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() -> std::io::Result<&'static str> {
+    signal::ctrl_c().await?;
+    Ok("Ctrl-C")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,20 +671,3 @@ mod tests {
     }
 }
 
-/// Wait for SIGTERM or SIGINT (Unix) / Ctrl-C (other platforms).
-#[cfg(unix)]
-async fn wait_for_shutdown_signal() -> std::io::Result<&'static str> {
-    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())?;
-    let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())?;
-    tokio::select! {
-        _ = sigterm.recv() => Ok("SIGTERM"),
-        _ = sigint.recv() => Ok("SIGINT"),
-    }
-}
-
-/// Wait for SIGTERM or SIGINT (Unix) / Ctrl-C (other platforms).
-#[cfg(not(unix))]
-async fn wait_for_shutdown_signal() -> std::io::Result<&'static str> {
-    signal::ctrl_c().await?;
-    Ok("Ctrl-C")
-}

@@ -667,7 +667,7 @@ fn format_network_test_results(result: &NetworkTestResult) -> String {
         check_mark, status
     ));
 
-    output.push_str("\n");
+    output.push('\n');
 
     let failed_tests = [
         !result.configuration_valid,

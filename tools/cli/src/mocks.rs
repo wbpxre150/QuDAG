@@ -728,7 +728,7 @@ impl TestScenarioBuilder {
 
     /// Build and configure the scenario
     pub async fn build(self) -> TestScenario {
-        let mut scenario = TestScenario {
+        let scenario = TestScenario {
             nodes: self.nodes,
             start_time: SystemTime::now(),
         };
@@ -757,6 +757,12 @@ impl TestScenarioBuilder {
         }
 
         scenario
+    }
+}
+
+impl Default for TestScenarioBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
