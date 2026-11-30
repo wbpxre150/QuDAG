@@ -579,7 +579,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_runner_start_stop() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "qudag-node-runner-test-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let config = NodeRunnerConfig {
+            data_dir: data_dir.clone(),
             rpc_transport: RpcTransport::Tcp("127.0.0.1:0".to_string()),
             ..Default::default()
         };
@@ -599,6 +608,9 @@ mod tests {
         // Should be able to stop
         assert!(node_runner.stop().await.is_ok());
         assert!(!*node_runner.is_running.read().await);
+
+        // Do not leave test state inside the repo.
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[tokio::test]

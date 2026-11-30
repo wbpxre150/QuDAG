@@ -1,0 +1,72 @@
+# P2P consolidation record (v2)
+
+This document records how each consolidation item from the P2P integration report
+(`quDAG_V2.md` §5) was resolved by the wbpxre-messenger harvest. Every item is
+either **wired**, **deprecated**, or **out of scope**, with the reason.
+
+## 1. Networking in the release gate — wired
+
+`scripts/validate-v2.sh --targeted` now runs:
+
+- `run_logged network cargo test --locked -p qudag-network`
+- `run_logged network-clippy cargo clippy --locked -p qudag-network --all-targets -- -D warnings`
+
+Networking is therefore qualified by the same gate as crypto, MCP, DAG and
+federation, instead of being excluded from it.
+
+## 2. `NetworkManager` dead dial path — deprecated
+
+`NetworkManager` (`core/network/src/lib.rs`) never started a swarm and
+`connect_peer` only derived a PeerId from a string and checked reputation; it
+never dialed. It is now marked:
+
+```rust
+#[deprecated(note = "use P2PNode/P2PHandle; this manager never starts a swarm or dials")]
+```
+
+The replacement is `P2PNode` / `P2PHandle`; `P2PHandle::dial` is the real dial
+path, and bootstrap / `--peer` multiaddrs are explicitly dialed at startup
+(`P2PNode::start`). CLI call sites were moved onto the supported path.
+
+## 3. Two RPC layers — out of scope
+
+`core/protocol` carries an authenticated `RpcServer` (`with_auth`) and a
+placeholder RPC path used by `node_runner`. Consolidating them is
+protocol-layer work, not part of the P2P harvest; the authenticated `RpcServer`
+is untouched by this work and remains the only authenticated RPC surface. This
+item stays open and is tracked here so it is not silently forgotten.
+
+## 4. Discovery surfaces and `.dark` surfaces — wired + deprecated
+
+Discovery: the kademlia behaviour inside `P2PNode` is **the** production
+discovery surface (it also carries the `.dark` records and the relay
+multiaddrs). The two parallel abstractions are deprecated, not deleted, because
+examples and tests still use them:
+
+- `KademliaDHT` (`core/network/src/kademlia.rs`) —
+  `#[deprecated(note = "not wired to the live swarm; kept for examples/tests only — see docs/p2p-consolidation-v2.md")]`
+- `KademliaPeerDiscovery` (`core/network/src/discovery.rs`) — same note.
+
+`.dark`: `DarkResolver` + `DhtClient` (`P2PDhtAdapter`) is the single `.dark`
+surface. Records are validated at the DHT store (`ValidatingRecordStore`),
+signed with ML-DSA, TTL-checked, and ownership is enforced on insert and on
+removal through owner-signed tombstones. The unused Cloudflare DNS-over-HTTPS
+`.dark` path is out of scope (never referenced by `P2PNode`).
+
+## 5. `SecureTransport` (TLS 1.3 / QUIC) swarm hook — out of scope
+
+`SecureTransport` is not wired into the swarm; the swarm uses noise + yamux
+today. Wiring TLS/QUIC is a separate transport feature, so it is out of scope
+here. The dangling commented-out `P2PNode` field/import in
+`core/network/src/transport.rs` was **removed** so no security-relevant hook is
+left commented out and misleading.
+
+## Relay topology note
+
+There are no dedicated relay nodes and no relay role flag. Every node runs a
+relay-service swarm on its own thread and port (`--relay-port`, default 8001)
+with a persisted identity (`<data-dir>/relay_keypair.bin`, mode 0600), while its
+client swarm keeps an ephemeral identity. `relay::Status::Enable` plus an
+explicit external address make the relay advertisement real; the client swarm
+publishes its own relay multiaddr into the DHT so peers can find relays without
+a privileged relay set.

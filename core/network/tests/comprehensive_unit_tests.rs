@@ -3,6 +3,8 @@
 //! This module provides exhaustive testing coverage for individual network components,
 //! ensuring each module functions correctly in isolation.
 
+// Exercises the legacy NetworkManager/discovery surfaces kept for compatibility.
+#![allow(deprecated)]
 use qudag_crypto::ml_dsa::MlDsaKeyPair;
 use qudag_crypto::ml_kem::MlKem768;
 use qudag_network::{

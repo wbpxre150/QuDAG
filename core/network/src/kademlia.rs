@@ -1,6 +1,9 @@
 //! Production-ready Kademlia DHT implementation for decentralized peer discovery
 //! with bootstrap node functionality, content routing, and peer reputation scoring.
 
+// Deprecated as a discovery surface (see docs/p2p-consolidation-v2.md);
+// the module's own impls keep using its types.
+#![allow(deprecated)]
 use crate::discovery::{
     DHTConfig, DiscoveredPeer, DiscoveryEvent, DiscoveryMethod, GeographicInfo, PeerScoringConfig,
 };
@@ -236,6 +239,7 @@ impl PeerReputation {
 }
 
 /// Kademlia DHT service with enhanced features
+#[deprecated(note = "not wired to the live swarm; kept for examples/tests only — see docs/p2p-consolidation-v2.md")]
 pub struct KademliaDHT {
     /// Kademlia instance (commented out - needs libp2p kad feature update)
     // kademlia: Kademlia<MemoryStore>,

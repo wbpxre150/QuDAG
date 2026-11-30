@@ -11,6 +11,8 @@ use crate::{
 };
 use qudag_crypto::KeyPair;
 use qudag_dag::QrDag;
+// Legacy manager: the coordinator still owns it; the live swarm is P2PNode.
+#[allow(deprecated)]
 use qudag_network::NetworkManager;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
@@ -31,6 +33,7 @@ pub struct Coordinator {
     /// Crypto manager
     crypto: Option<KeyPair>,
     /// Network manager
+    #[allow(deprecated)]
     network: Option<NetworkManager>,
     /// DAG manager
     dag: Option<QrDag>,
@@ -160,6 +163,7 @@ impl Coordinator {
     }
 
     /// Get network manager
+    #[allow(deprecated)]
     pub fn network_manager(&self) -> Option<&NetworkManager> {
         self.network.as_ref()
     }
@@ -181,7 +185,10 @@ impl Coordinator {
     async fn init_network(&mut self) -> Result<(), ProtocolError> {
         // TODO: Initialize proper network manager
         // For now, create a placeholder
-        self.network = Some(NetworkManager::new());
+        #[allow(deprecated)]
+        {
+            self.network = Some(NetworkManager::new());
+        }
         Ok(())
     }
 

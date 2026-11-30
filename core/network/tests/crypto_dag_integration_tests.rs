@@ -10,6 +10,8 @@
 //! be driven through the public API; these tests check the layer chain built for
 //! a route and that a node off the route cannot peel any layer.
 
+// Exercises the legacy NetworkManager/discovery surfaces kept for compatibility.
+#![allow(deprecated)]
 use qudag_crypto::fingerprint::Fingerprint;
 use qudag_crypto::ml_dsa::{MlDsaKeyPair, MlDsaPublicKey};
 use qudag_dag::consensus::{ConsensusStatus, QRAvalanche};

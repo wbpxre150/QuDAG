@@ -1,6 +1,9 @@
 //! Production-ready P2P network peer discovery implementation with Kademlia DHT,
 //! dark addressing support, and sophisticated peer reputation management.
 
+// Deprecated as a discovery surface (see docs/p2p-consolidation-v2.md);
+// the module's own impls keep using its types.
+#![allow(deprecated)]
 use crate::dark_resolver::DarkResolver;
 use crate::shadow_address::{DefaultShadowAddressHandler, NetworkType, ShadowAddress};
 use crate::types::NetworkError;
@@ -811,6 +814,7 @@ impl DiscoveredPeer {
 }
 
 /// Production-ready peer discovery service with advanced DHT, dark addressing, and load balancing.
+#[deprecated(note = "not wired to the live swarm; kept for examples/tests only — see docs/p2p-consolidation-v2.md")]
 #[allow(dead_code)]
 pub struct KademliaPeerDiscovery {
     /// Configuration

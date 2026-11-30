@@ -1,4 +1,6 @@
 use anyhow::{anyhow, Result};
+// Legacy manager kept for the peer CLI surface; the live swarm is P2PNode/P2PHandle.
+#[allow(deprecated)]
 use qudag_network::{NetworkConfig, NetworkManager};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -97,6 +99,7 @@ pub struct PeerManager {
     /// Known peers
     peers: Arc<RwLock<HashMap<String, PeerInfo>>>,
     /// Network manager instance
+    #[allow(deprecated)]
     network_manager: Arc<Mutex<NetworkManager>>,
     /// Last save timestamp
     last_save: Arc<Mutex<SystemTime>>,
@@ -121,6 +124,7 @@ impl PeerManager {
             ..Default::default()
         };
 
+        #[allow(deprecated)]
         let mut network_manager = NetworkManager::with_config(network_config);
         network_manager.initialize().await?;
 

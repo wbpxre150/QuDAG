@@ -4,6 +4,8 @@
 //! connection management, message processing, routing, and peer discovery
 //! under high concurrency and contention scenarios.
 
+// Exercises the legacy NetworkManager/discovery surfaces kept for compatibility.
+#![allow(deprecated)]
 use qudag_network::{
     connection::ConnectionManager,
     message::MessageQueue,

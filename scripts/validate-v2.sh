@@ -44,6 +44,8 @@ if [[ "$mode" == targeted ]]; then
   run_logged crypto cargo test --locked -p qudag-crypto --lib --test ml_kem_v2 --test ml_kem_tests
   run_logged mcp cargo test --locked -p qudag-mcp --lib
   run_logged dag-library cargo test --locked -p qudag-dag --lib
+  run_logged network cargo test --locked -p qudag-network
+  run_logged network-clippy cargo clippy --locked -p qudag-network --all-targets -- -D warnings
 else
   # Audit precedes compilation so workspace failures cannot hide advisory failures.
   # CI additionally executes audit as an independent mandatory job.

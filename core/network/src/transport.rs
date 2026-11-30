@@ -283,8 +283,6 @@ pub struct SecureTransport {
     stats: Arc<ParkingRwLock<TransportStats>>,
     /// Connection ID counter
     connection_counter: Arc<std::sync::atomic::AtomicU64>,
-    /// P2P node for libp2p integration (temporarily disabled for compilation)
-    // p2p_node: Option<Arc<Mutex<P2PNode>>>,
     /// Traffic obfuscator
     traffic_obfuscator: Option<Arc<TrafficObfuscator>>,
 }

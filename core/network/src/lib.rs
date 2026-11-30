@@ -39,11 +39,13 @@ pub use dht_validation::{
     ValidationConfig, ValidationError, ValidationMetrics, ValidationResult,
     ValidatingRecordStore,
 };
+#[allow(deprecated)]
 pub use discovery::{
     DiscoveredPeer, DiscoveryConfig, DiscoveryEvent, DiscoveryMethod, DiscoveryStats,
     KademliaPeerDiscovery,
 };
 pub use dns::{CloudflareClient, CloudflareConfig, DnsError, DnsManager, DnsRecord, RecordType};
+#[allow(deprecated)]
 pub use kademlia::{BootstrapConfig, ContentRoutingConfig, KademliaDHT, PeerReputation};
 pub use message::MessageEnvelope;
 pub use nat_traversal::{
@@ -112,6 +114,7 @@ fn peer_id_for_address(address: &str) -> LibP2PPeerId {
 }
 
 /// Comprehensive network manager for P2P operations
+#[deprecated(note = "use P2PNode/P2PHandle; this manager never starts a swarm or dials")]
 pub struct NetworkManager {
     /// Local peer ID
     local_peer_id: Option<LibP2PPeerId>,
@@ -278,12 +281,14 @@ impl ReputationManager {
     }
 }
 
+#[allow(deprecated)]
 impl Default for NetworkManager {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[allow(deprecated)]
 impl NetworkManager {
     /// Create new network manager with default configuration
     pub fn new() -> Self {
