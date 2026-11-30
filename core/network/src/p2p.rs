@@ -14,6 +14,7 @@ use libp2p::{
     identify::{self},
     identity::{self, Keypair},
     kad::{self, QueryResult},
+    kad::store::RecordStore,
     mdns::{self},
     noise,
     ping::{self},
@@ -161,6 +162,30 @@ type DhtPutResponse = oneshot::Sender<Result<(), Box<dyn Error + Send + Sync>>>;
 
 /// Response channel for a DHT get query
 type DhtGetResponse = oneshot::Sender<Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>>>;
+
+/// DHT debug instrumentation (behind `QUDAG_DHT_DEBUG=1`).
+///
+/// Logs the put/get query id and result, and the routing-table peer count at
+/// query time, to diagnose completion semantics. Temporary: keep until the
+/// criterion-10 root cause is confirmed and the instrumentation is no longer
+/// needed for diagnosis.
+fn dht_debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("QUDAG_DHT_DEBUG")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+/// Count of routing-table peers (sum of non-empty k-bucket entries).
+fn dht_routing_table_size(swarm: &mut libp2p::Swarm<NetworkBehaviourImpl>) -> usize {
+    let mut count = 0usize;
+    for bucket in swarm.behaviour_mut().kademlia.kbuckets() {
+        count += bucket.num_entries();
+    }
+    count
+}
 /// Configuration for the P2P network node
 #[derive(Debug, Clone)]
 pub struct NetworkConfig {
@@ -1307,6 +1332,19 @@ impl P2PNode {
             }
             kad::Event::InboundRequest { request } => {
                 debug!("Kademlia inbound request: {:?}", request);
+                // The store is configured with `StoreInserts::FilterBoth`, so
+                // received records are NOT stored automatically — they are
+                // emitted here for the application to (optionally) keep.
+                // Store put records so inbound records survive the publisher.
+                if let kad::InboundRequest::PutRecord {
+                    record: Some(record),
+                    ..
+                } = request
+                {
+                    if let Err(e) = self.swarm.behaviour_mut().kademlia.store_mut().put(record) {
+                        warn!("Inbound DHT record not stored: {}", e);
+                    }
+                }
             }
             kad::Event::OutboundQueryProgressed {
                 id,
@@ -1314,6 +1352,9 @@ impl P2PNode {
                 ..
             } => {
                 // Handle DHT put query result
+                if dht_debug_enabled() {
+                    info!("DHT put result: query_id={:?} result={:?}", id, result);
+                }
                 if let Some(response_tx) = self.pending_dht_puts.remove(&id) {
                     match result {
                         Ok(_) => {
@@ -1333,6 +1374,9 @@ impl P2PNode {
                 ..
             } => {
                 // Handle DHT get query result
+                if dht_debug_enabled() {
+                    info!("DHT get result: query_id={:?} result={:?}", id, result);
+                }
                 if let Some(response_tx) = self.pending_dht_gets.remove(&id) {
                     match result {
                         Ok(kad::GetRecordOk::FoundRecord(peer_record)) => {
@@ -2211,6 +2255,16 @@ impl P2PNode {
     ) {
         let record = kad::Record::new(key, value);
 
+        if dht_debug_enabled() {
+            let routing_table_size = dht_routing_table_size(&mut self.swarm);
+            info!(
+                "DHT put: record_key={:?} value_len={} routing_table_size={}",
+                record.key,
+                record.value.len(),
+                routing_table_size
+            );
+        }
+
         match self
             .swarm
             .behaviour_mut()
@@ -2218,6 +2272,9 @@ impl P2PNode {
             .put_record(record, kad::Quorum::One)
         {
             Ok(query_id) => {
+                if dht_debug_enabled() {
+                    info!("DHT put query started: query_id={:?}", query_id);
+                }
                 // Store the response channel to send the result when the query completes
                 self.pending_dht_puts.insert(query_id, response_tx);
             }
@@ -2238,11 +2295,23 @@ impl P2PNode {
     ) {
         let record_key = kad::RecordKey::new(&key);
 
+        if dht_debug_enabled() {
+            let routing_table_size = dht_routing_table_size(&mut self.swarm);
+            info!(
+                "DHT get: record_key={:?} routing_table_size={}",
+                key, routing_table_size
+            );
+        }
+
         let query_id = self
             .swarm
             .behaviour_mut()
             .kademlia
             .get_record(record_key);
+
+        if dht_debug_enabled() {
+            info!("DHT get query started: query_id={:?}", query_id);
+        }
 
         // Store the response channel to send the result when the query completes
         self.pending_dht_gets.insert(query_id, response_tx);

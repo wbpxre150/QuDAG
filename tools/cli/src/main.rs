@@ -1070,31 +1070,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &mut rng,
                 ) {
                     Ok(dark_address) => {
-                        println!("✓ Successfully registered dark address");
-                        println!("  Domain: {}", dark_address.domain);
-                        println!("  Address: {}", dark_address.address);
-                        println!(
-                            "  Registration time: {}",
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
-                                .as_secs()
-                        );
+                        // The puts above must be confirmed before we report
+                        // success; read the record back through the DHT via a
+                        // fresh swarm (separate from the publishing node) so a
+                        // record that never propagated cannot print as
+                        // registered.
+                        if let Some(task) = node_task {
+                            task.abort();
+                        }
+                        match read_record_back(
+                            peer.as_deref(),
+                            &dark_address.domain,
+                            std::time::Duration::from_secs(10),
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                println!("✓ Successfully registered dark address");
+                                println!("  Domain: {}", dark_address.domain);
+                                println!("  Address: {}", dark_address.address);
+                                println!(
+                                    "  Registration time: {}",
+                                    std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap()
+                                        .as_secs()
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "✗ Error: record did not read back through the DHT: {}",
+                                    e
+                                );
+                                std::process::exit(1);
+                            }
+                        }
                     }
                     Err(DarkResolverError::DomainExists) => {
+                        if let Some(task) = node_task {
+                            task.abort();
+                        }
                         println!("✗ Error: Domain already registered");
+                        std::process::exit(1);
                     }
                     Err(DarkResolverError::InvalidDomain) => {
+                        if let Some(task) = node_task {
+                            task.abort();
+                        }
                         println!("✗ Error: Invalid domain format");
                         println!("  Domain must contain only alphanumeric characters and hyphens");
                         println!("  Examples: 'myservice', 'test-node'");
+                        std::process::exit(1);
                     }
                     Err(e) => {
+                        if let Some(task) = node_task {
+                            task.abort();
+                        }
                         println!("✗ Error registering domain: {:?}", e);
+                        std::process::exit(1);
                     }
-                }
-                if let Some(task) = node_task {
-                    task.abort();
                 }
             }
             AddressCommands::Resolve { domain, peer } => {
@@ -1110,13 +1144,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
-                match resolver.lookup_domain(&domain) {
+                // Retry the lookup for up to 10 s — replication and DHT query
+                // completion are asynchronous, so a single miss is not final.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let mut result = resolver.lookup_domain(&domain);
+                loop {
+                    match result {
+                        Ok(_) | Err(DarkResolverError::InvalidDomain) => break,
+                        Err(_) => {
+                            if std::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            result = resolver.lookup_domain(&domain);
+                        }
+                    }
+                }
+
+                let mut exit_code: i32 = 0;
+                match result {
                     Ok(record) => {
+                        let signature_prefix_len = record.signature.len().min(16);
                         println!("✓ Domain found:");
                         println!("  Domain: {}", domain);
                         println!(
-                            "  Signing public key size: {} bytes",
-                            record.signing_public_key.len()
+                            "  Signing public key: {}",
+                            base58_encode(&record.signing_public_key)
                         );
                         println!(
                             "  Encryption public key size: {} bytes",
@@ -1129,7 +1182,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("  TTL: {} seconds", record.ttl);
                         println!("  Registered at: {} (Unix timestamp)", record.registered_at);
                         println!("  Expires at: {} (Unix timestamp)", record.expires_at);
-                        println!("  Owner ID: {}", record.owner_id);
+                        println!("  Owner ID: {}", hex::encode(record.owner_id.as_bytes()));
+                        println!(
+                            "  Signature length: {} bytes",
+                            record.signature.len()
+                        );
+                        println!(
+                            "  Signature first bytes: {}",
+                            hex::encode(&record.signature[..signature_prefix_len])
+                        );
                         println!("  Quantum-resistant: ML-DSA + ML-KEM encryption");
                     }
                     Err(DarkResolverError::DomainNotFound) => {
@@ -1138,16 +1199,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "  Use 'qudag address register {}' to register it first",
                             domain
                         );
+                        exit_code = 1;
                     }
                     Err(DarkResolverError::InvalidDomain) => {
                         println!("✗ Invalid domain format: {}", domain);
+                        exit_code = 1;
                     }
                     Err(e) => {
                         println!("✗ Error resolving domain: {:?}", e);
+                        exit_code = 1;
                     }
                 }
                 if let Some(task) = node_task {
                     task.abort();
+                }
+                if exit_code != 0 {
+                    std::process::exit(exit_code);
                 }
             }
             AddressCommands::Shadow { ttl } => {
@@ -1791,6 +1858,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Minimal base58 encoder (no external dependency).
+fn base58_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    if bytes.is_empty() {
+        return String::new();
+    }
+    // Count leading zero bytes (each renders as the base58 zero-digit '1')
+    let leading_zeros = bytes.iter().take_while(|&&b| b == 0).count();
+    // Treat the byte array as a big-endian number, in LSB-first digits
+    let mut digits = vec![0u8];
+    for &byte in bytes {
+        let mut carry = byte as usize;
+        for digit in digits.iter_mut() {
+            let current = (*digit as usize) * 256 + carry;
+            *digit = (current % 58) as u8;
+            carry = current / 58;
+        }
+        while carry > 0 {
+            digits.push(carry as u8 % 58);
+            carry /= 58;
+        }
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == 0 {
+        digits.pop();
+    }
+    let mut out = String::new();
+    for _ in 0..leading_zeros {
+        out.push('1');
+    }
+    for &d in digits.iter().rev() {
+        out.push(ALPHABET[d as usize] as char);
+    }
+    out
+}
+
 /// Extract the embedded `PeerId` from a multiaddr (`/ip4/.../p2p/<PeerId>`).
 fn peer_id_from_multiaddr(
     addr: &libp2p::core::multiaddr::Multiaddr,
@@ -1842,7 +1944,7 @@ async fn build_attached_resolver(
         .await
         .map_err(|e| -> Box<dyn std::error::Error> { e })?;
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if handle.connected_peers().await.contains(&expected_peer_id) {
             break;
@@ -1866,6 +1968,49 @@ async fn build_attached_resolver(
 
     let resolver = DarkResolver::with_dht(Arc::new(P2PDhtAdapter::new(Arc::new(handle))));
     Ok((resolver, Some(node_task)))
+}
+
+/// Read a record back through the DHT with a fresh, short-lived node
+/// (separate from the publishing node), retrying for up to `timeout`.
+///
+/// Returns `Ok(())` when the record is retrievable through the DHT (the
+/// record lives in the network, not just in the publishing node's in-memory
+/// store). Returns `Err` otherwise.
+async fn read_record_back(
+    peer: Option<&str>,
+    domain: &str,
+    timeout: std::time::Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(peer) = peer else {
+        // Local-only mode (no --peer): the local resolver already holds the
+        // record, so the read-back is satisfied without a DHT round-trip.
+        return Ok(());
+    };
+    let (read_back_resolver, read_back_task) = build_attached_resolver(Some(peer)).await?;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut found = false;
+    loop {
+        match read_back_resolver.lookup_domain(domain) {
+            Ok(_) => {
+                found = true;
+                break;
+            }
+            Err(_) => {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+    if let Some(task) = read_back_task {
+        task.abort();
+    }
+    if found {
+        Ok(())
+    } else {
+        Err("record not found on a fresh DHT read-back".into())
+    }
 }
 /// Start a real node with P2P networking and DAG processing
 async fn run_node(node_config: NodeConfig) -> Result<(), Box<dyn std::error::Error>> {

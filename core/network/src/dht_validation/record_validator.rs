@@ -143,6 +143,14 @@ impl RecordValidator {
         let parsed = parse_index_prefixed(&record.value)
             .ok_or_else(|| ValidationError::DeserializationError("peer id index record".into()))?;
 
+        // (a) key parity: the record key must be the single shared derivation
+        // of the peer-index key for the record's PeerId (the same derivation
+        // the resolver write and read paths use).
+        let derived_key = RecordKey::new(&DarkResolver::peer_id_to_dht_key(&parsed.peer_id));
+        if record.key != derived_key {
+            return Err(ValidationError::IndexKeyMismatch);
+        }
+
         // (c) ML-DSA signature verification
         parsed.verify_signature().map_err(|e| {
             self.metrics.signature_failures.fetch_add(1, Ordering::Relaxed);

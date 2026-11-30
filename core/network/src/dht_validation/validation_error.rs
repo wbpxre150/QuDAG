@@ -41,6 +41,9 @@ pub enum ValidationError {
     #[error("PeerId index record inconsistent with domain record")]
     InconsistentPeerIdIndex,
 
+    #[error("PeerId index record key does not match the derived key for its PeerId")]
+    IndexKeyMismatch,
+
     #[error("Tombstone key does not match the record key")]
     TombstoneKeyMismatch,
 
@@ -75,6 +78,7 @@ impl ValidationError {
             ValidationError::UnsupportedRecordType => "unsupported_type",
             ValidationError::RecordTooLarge { .. } => "too_large",
             ValidationError::InconsistentPeerIdIndex => "inconsistent_index",
+            ValidationError::IndexKeyMismatch => "index_key_mismatch",
             ValidationError::TombstoneKeyMismatch => "tombstone_key_mismatch",
             ValidationError::TombstoneOwnerMismatch => "tombstone_owner_mismatch",
             ValidationError::StorageCapacityExceeded(_) => "capacity_exceeded",
