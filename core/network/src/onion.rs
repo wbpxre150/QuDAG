@@ -11,6 +11,8 @@ use thiserror::Error;
 use tokio::sync::Mutex as TokioMutex;
 
 pub mod cell_events;
+pub mod exit_node;
+pub mod relay_handler;
 pub mod cells;
 pub mod fragmenter;
 pub mod reassembler;
@@ -33,6 +35,8 @@ pub use reassembler::{
     ReassemblyMetrics, ReassemblyState,
 };
 pub use circuit_builder::CircuitBuilder;
+pub use exit_node::{DeliveredMessage, ExitNode, DEFAULT_MAX_PENDING_MESSAGES};
+pub use relay_handler::{RelayCircuit, RelayCircuitState, RelayHandler};
 pub use onion_directory::{
     decode_onion_key, encode_onion_key, OnionDirectory, OnionDirectoryError, DEFAULT_MAX_NODES,
 };

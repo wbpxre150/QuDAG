@@ -367,7 +367,7 @@ impl CircuitBuilder {
 }
 
 /// Encrypt data with one ChaCha20-Poly1305 layer.
-fn encrypt_layer(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, OnionError> {
+pub(crate) fn encrypt_layer(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, OnionError> {
     let mut nonce_bytes = [0u8; 12];
     SystemRandom::new()
         .fill(&mut nonce_bytes)
@@ -387,7 +387,7 @@ fn encrypt_layer(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, OnionError> {
 }
 
 /// Decrypt one ChaCha20-Poly1305 layer (nonce is prepended).
-fn decrypt_layer(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, OnionError> {
+pub(crate) fn decrypt_layer(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, OnionError> {
     if data.len() < 12 {
         return Err(OnionError::DecryptionError("Data too short for nonce".into()));
     }

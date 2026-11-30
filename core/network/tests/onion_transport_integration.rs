@@ -186,3 +186,147 @@ async fn test_onion_circuit_built_through_directory() {
     c_run.abort();
     a_run.abort();
 }
+
+/// Helper: wait (bounded) for an OnionMessageDelivered event on `handle`.
+async fn wait_for_delivery(handle: &P2PHandle, timeout: Duration) -> Vec<u8> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            handle.next_event(),
+        )
+        .await
+        {
+            Ok(Some(qudag_network::p2p::P2PEvent::OnionMessageDelivered { payload, .. })) => {
+                return payload;
+            }
+            Ok(Some(_)) => continue, // skip other events
+            Ok(None) => panic!("event channel closed (delivery never emitted)"),
+            Err(_) => panic!("timeout waiting for OnionMessageDelivered"),
+        }
+    }
+}
+
+/// Helper: assert that no OnionMessageDelivered event arrives on `handle`
+/// within the bounded window (the relay hop never observes the plaintext).
+async fn assert_no_delivery(handle: &P2PHandle, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            handle.next_event(),
+        )
+        .await
+        {
+            Ok(Some(qudag_network::p2p::P2PEvent::OnionMessageDelivered { .. })) => {
+                panic!("relay hop observed a plaintext delivery")
+            }
+            Ok(Some(_)) => continue, // skip other events
+            Ok(None) => return,      // channel closed
+            Err(_) => return,       // window elapsed
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_onion_message_through_relay_hop() {
+    // Spawn node B (listener).
+    let (mut node_b, handle_b) = P2PNode::new(test_config()).await.unwrap();
+    node_b.start().await.unwrap();
+    let b_run = tokio::spawn(async move {
+        let _ = node_b.run().await;
+    });
+
+    // Spawn node C (listener).
+    let (mut node_c, handle_c) = P2PNode::new(test_config()).await.unwrap();
+    node_c.start().await.unwrap();
+    let c_run = tokio::spawn(async move {
+        let _ = node_c.run().await;
+    });
+
+    // Spawn node A (dialer).
+    let (mut node_a, handle_a) = P2PNode::new(test_config()).await.unwrap();
+    node_a.start().await.unwrap();
+    let a_run = tokio::spawn(async move {
+        let _ = node_a.run().await;
+    });
+
+    let b_peer_id = handle_b.local_peer_id().await;
+    let c_peer_id = handle_c.local_peer_id().await;
+
+    let b_listeners = wait_for_listeners(&handle_b, Duration::from_secs(10)).await;
+    let b_multiaddr = format!("{}/p2p/{}", b_listeners[0], b_peer_id)
+        .parse::<Multiaddr>()
+        .unwrap();
+
+    handle_a.dial(b_multiaddr).await.unwrap();
+    assert!(
+        wait_for_connection(&handle_a, b_peer_id, Duration::from_secs(10)).await,
+        "node A never connected to node B"
+    );
+
+    let c_listeners = wait_for_listeners(&handle_c, Duration::from_secs(10)).await;
+    let c_multiaddr = format!("{}/p2p/{}", c_listeners[0], c_peer_id)
+        .parse::<Multiaddr>()
+        .unwrap();
+
+    handle_a.dial(c_multiaddr.clone()).await.unwrap();
+    assert!(
+        wait_for_connection(&handle_a, c_peer_id, Duration::from_secs(10)).await,
+        "node A never connected to node C"
+    );
+
+    handle_b.dial(c_multiaddr).await.unwrap();
+    assert!(
+        wait_for_connection(&handle_b, c_peer_id, Duration::from_secs(10)).await,
+        "node B never connected to node C"
+    );
+
+    let timeout = Duration::from_secs(15);
+
+    // OnionKey exchange populates every directory.
+    let timeout_dirs = Duration::from_secs(15);
+    wait_for_directory(
+        &handle_a,
+        &[b_peer_id, c_peer_id],
+        timeout_dirs,
+    )
+    .await;
+
+    // Build a 2-hop circuit A->B->C (oldest-seen first -> B is hop 0, C hop 1).
+    let circuit_id = handle_a.build_onion_circuit(2).await.unwrap();
+
+    let hops = handle_a.circuit_hops(circuit_id).await.unwrap();
+    assert_eq!(hops.len(), 2, "circuit must have exactly two hops");
+    assert_eq!(hops[0], b_peer_id.to_bytes(), "hop 0 must be node B");
+    assert_eq!(hops[1], c_peer_id.to_bytes(), "hop 1 must be node C");
+
+    // 4 KiB payload: must fragment into >= 3 cells.
+    let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+    let fragmenter = qudag_network::onion::MessageFragmenter::new();
+    let plan = fragmenter.fragment_message(&payload).unwrap();
+    assert!(
+        plan.total_fragments >= 3,
+        "4 KiB payload must fragment into >= 3 cells (got {})",
+        plan.total_fragments
+    );
+
+    handle_a
+        .send_onion_payload(circuit_id, payload.clone())
+        .await
+        .unwrap();
+
+    // Node C (the exit) observes OnionMessageDelivered with the byte-identical payload.
+    let delivered = wait_for_delivery(&handle_c, timeout).await;
+    assert_eq!(
+        delivered, payload,
+        "exit node delivered a payload that does not match the sent 4 KiB payload"
+    );
+
+    // Node B (the relay hop) never observed the plaintext.
+    assert_no_delivery(&handle_b, Duration::from_secs(2)).await;
+
+    b_run.abort();
+    c_run.abort();
+    a_run.abort();
+}

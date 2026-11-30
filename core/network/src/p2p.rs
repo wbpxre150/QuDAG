@@ -114,9 +114,15 @@ use tracing::{debug, info, warn};
 
 use crate::dht_validation::{ValidationConfig, ValidatingRecordStore};
 use crate::routing::Router;
+use crate::onion::cells::{
+    DataBeginPayload, DataEndPayload, DataFragmentPayload, DataSinglePayload, RelayCommand,
+    RelayPayload,
+};
+use crate::onion::circuit_builder::encrypt_layer;
 use crate::onion::{
-    encode_onion_key, decode_onion_key, Cell, CellCommand, CellReceptionManager, CircuitBuilder,
-    CircuitManager, DirectoryClient, MLKEMOnionRouter,
+    decode_onion_key, encode_onion_key, Cell, CellCommand, CellReceptionManager, CircuitBuilder,
+    CircuitManager, DirectoryClient, ExitNode, FragmentType, MLKEMOnionRouter,
+    MessageFragmenter, RelayHandler,
 };
 // Optimization features disabled for initial release
 // use crate::optimized::message_chunking::{MessageChunker, ChunkerConfig, ChunkedMessage};
@@ -353,6 +359,13 @@ pub enum P2PCommand {
         circuit_id: u64,
         response: oneshot::Sender<Result<Vec<Vec<u8>>, String>>,
     },
+    /// Send a payload through an established circuit, fragmenting it into
+    /// cells when it exceeds FRAGMENT_PAYLOAD_SIZE (Phase 3c)
+    SendOnionPayload {
+        circuit_id: u64,
+        payload: Vec<u8>,
+        response: oneshot::Sender<Result<(), Box<dyn Error + Send + Sync>>>,
+    },
 }
 /// Events emitted by the P2P network
 #[derive(Debug)]
@@ -384,6 +397,11 @@ pub enum P2PEvent {
     OnionMessageReceived {
         peer_id: LibP2PPeerId,
         cell: Cell,
+    },
+    /// Onion payload delivered locally at the exit hop (Phase 3c)
+    OnionMessageDelivered {
+        peer_id: LibP2PPeerId,
+        payload: Vec<u8>,
     },
     /// Routing table updated
     RoutingTableUpdated,
@@ -427,6 +445,16 @@ pub struct P2PNode {
     onion_router: MLKEMOnionRouter,
     /// Client-side circuit builder (owns cell waits; sends via the handle)
     circuit_builder: Arc<CircuitBuilder>,
+    /// Relay handler (owns per-circuit hop state; CREATE/EXTEND/RELAY)
+    relay_handler: Arc<RelayHandler>,
+    /// Pending app-layer response forwarders: id -> the real inbound channel.
+    pending_app_responses: HashMap<u64, request_response::ResponseChannel<QuDagResponse>>,
+    /// Forwarder channel sender (spawned tasks forward app answers here)
+    app_response_forwarder_tx: mpsc::UnboundedSender<(u64, QuDagResponse)>,
+    /// Receiver of the forwarded app-layer answers
+    app_response_forwarder_rx: mpsc::UnboundedReceiver<(u64, QuDagResponse)>,
+    /// Monotonic id for the pending app-response map
+    next_app_response_id: u64,
     // Message chunker for large messages (disabled for initial release)
     // message_chunker: MessageChunker,
 }
@@ -459,6 +487,29 @@ impl P2PHandle {
             .send(P2PCommand::SendOnionMessage {
                 peer_id,
                 cell,
+                response: tx,
+            })
+            .map_err(|_| "P2P node offline")?;
+        rx.await.map_err(|_| "Command failed")?
+    }
+
+    /// Send an onion payload through an established circuit (Phase 3c).
+    ///
+    /// The payload is fragmented with `MessageFragmenter` when it exceeds
+    /// `FRAGMENT_PAYLOAD_SIZE` (1885 B); each fragment is sent as its own
+    /// RELAY cell wrapping a `DataSingle`/`DataBegin`/`DataFragment`/`DataEnd`
+    /// payload, encrypted with the circuit's established hop keys. The exit
+    /// node reassembles and delivers the payload locally.
+    pub async fn send_onion_payload(
+        &self,
+        circuit_id: u64,
+        payload: Vec<u8>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(P2PCommand::SendOnionPayload {
+                circuit_id,
+                payload,
                 response: tx,
             })
             .map_err(|_| "P2P node offline")?;
@@ -774,6 +825,7 @@ impl P2PNode {
         // Set up channels and state
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (app_response_forwarder_tx, app_response_forwarder_rx) = mpsc::unbounded_channel();
         let (router_tx, _) = mpsc::channel(1024);
         let router = Router::new(router_tx);
 
@@ -808,6 +860,18 @@ impl P2PNode {
             Arc::clone(&cell_reception),
         ));
 
+        // Relay handler: shares the handle, reception manager and event
+        // channel; owns the circuit-control bookkeeping (reverse map), the
+        // per-circuit hop keys and the local exit node.
+        let relay_handler = Arc::new(RelayHandler::new(
+            handle.clone(),
+            Arc::clone(&cell_reception),
+            ExitNode::new(),
+            event_tx.clone(),
+            local_peer_id,
+            Duration::from_secs(5),
+        ));
+
         // Initialize message chunker (disabled for initial release)
         // let chunker_config = ChunkerConfig {
         //     max_chunk_size: 65536, // 64KB chunks
@@ -835,6 +899,11 @@ impl P2PNode {
             circuit_manager,
             onion_router,
             circuit_builder,
+            relay_handler,
+            pending_app_responses: HashMap::new(),
+            app_response_forwarder_tx,
+            app_response_forwarder_rx,
+            next_app_response_id: 0,
             // message_chunker,
         };
 
@@ -912,6 +981,20 @@ impl P2PNode {
                     } else {
                         // Command channel closed, exit loop
                         break;
+                    }
+                }
+                app_response = self.app_response_forwarder_rx.recv() => {
+                    // The application answered an inbound RequestReceived event;
+                    // forward that answer to the real inbound channel so the
+                    // hop that sent the cell gets an ack.
+                    if let Some((id, response)) = app_response {
+                        if let Some(real_channel) = self.pending_app_responses.remove(&id) {
+                            let _ = self
+                                .swarm
+                                .behaviour_mut()
+                                .request_response
+                                .send_response(real_channel, response);
+                        }
                     }
                 }
             }
@@ -1318,12 +1401,16 @@ impl P2PNode {
                             match Cell::decode(&bytes) {
                                 Ok(cell) => {
                                     self.cell_reception.notify_cell_received(cell.clone()).await;
-                                    // Inbound CREATE cells are answered with CREATED.
-                                    if cell.command == CellCommand::Create {
-                                        if let Err(e) = self.handle_create_cell(peer, &cell).await {
-                                            warn!("CREATE cell handling failed from {}: {}", peer, e);
+                                    // Route the cell through the relay handler
+                                    // (CREATE/EXTEND/RELAY). Spawned so the event
+                                    // loop never blocks on handler work.
+                                    let handler = self.relay_handler.clone();
+                                    let cell_clone = cell.clone();
+                                    tokio::spawn(async move {
+                                        if let Err(e) = handler.handle_cell(cell_clone, peer).await {
+                                            warn!("Relay handler cell handling failed from {}: {}", peer, e);
                                         }
-                                    }
+                                    });
                                     self.event_tx.send(P2PEvent::OnionMessageReceived {
                                         peer_id: peer,
                                         cell,
@@ -1366,28 +1453,28 @@ impl P2PNode {
                                 .map_err(|_| "Failed to send response")?;
                         }
                         QuDagRequest::Message { request_id, .. } => {
-                            // Handle the request and prepare response
-                            let response = QuDagResponse::Message {
-                                request_id: request_id.clone(),
-                                payload: vec![], // TODO: Process request and generate actual response
-                            };
-
-                            // Send the response back directly
-                            self.swarm
-                                .behaviour_mut()
-                                .request_response
-                                .send_response(channel, response)
-                                .map_err(|_| "Failed to send response")?;
-
-                            // Also emit event for the application layer
-                            let (tx, _rx) = oneshot::channel();
+                            // Emit the event with a live channel; the
+                            // application answers through it. The answer is
+                            // forwarded to the real inbound channel by the
+                            // event loop, so a relay can answer the hop that
+                            // sent it the cell.
+                            let (event_tx, event_rx) = oneshot::channel::<QuDagResponse>();
+                            let id = self.next_app_response_id;
+                            self.next_app_response_id += 1;
+                            self.pending_app_responses.insert(id, channel);
+                            let forwarder_tx = self.app_response_forwarder_tx.clone();
+                            tokio::spawn(async move {
+                                if let Ok(response) = event_rx.await {
+                                    let _ = forwarder_tx.send((id, response));
+                                }
+                            });
                             self.event_tx.send(P2PEvent::RequestReceived {
                                 peer_id: peer,
                                 request: QuDagRequest::Message {
                                     request_id,
                                     payload: Vec::new(),
                                 },
-                                channel: tx,
+                                channel: event_tx,
                             })?;
                         }
                     }
@@ -1435,6 +1522,7 @@ impl P2PNode {
     /// the ciphertext back; the client decapsulates it and derives the shared
     /// symmetric key (same ring-HKDF derivation). No per-circuit state is kept
     /// here in Phase 3b — relay-side state lands in Phase 3c.
+    #[allow(dead_code)] // superseded by the relay handler's CREATE handling
     async fn handle_create_cell(&mut self, peer_id: LibP2PPeerId, cell: &Cell) -> Result<(), String> {
         use crate::onion::cells::CreatePayload;
         use crate::onion::cells::CreatedPayload;
@@ -1507,6 +1595,14 @@ impl P2PNode {
                 response,
             } => {
                 let result = self.send_onion_cell_internal(peer_id, cell).await;
+                let _ = response.send(result);
+            }
+            P2PCommand::SendOnionPayload {
+                circuit_id,
+                payload,
+                response,
+            } => {
+                let result = self.send_onion_payload_internal(circuit_id, payload).await;
                 let _ = response.send(result);
             }
             P2PCommand::Dial { addr, response } => {
@@ -1691,6 +1787,117 @@ impl P2PNode {
             .send_request(&peer_id, request);
 
         debug!("Sent onion cell to peer: {:?}", peer_id);
+        Ok(())
+    }
+
+    /// Send an onion payload through an established circuit (Phase 3c).
+    ///
+    /// Fragments the payload with `MessageFragmenter` (single-cell
+    /// optimization when it fits), wraps each fragment in a RELAY cell
+    /// carrying a `DataSingle`/`DataBegin`/`DataFragment`/`DataEnd` payload,
+    /// encrypts with the circuit's established hop keys (innermost first, as
+    /// in the circuit builder), and queues one cell per fragment to the
+    /// circuit's entry hop.
+    async fn send_onion_payload_internal(
+        &mut self,
+        circuit_id: u64,
+        payload: Vec<u8>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let (entry_peer, hop_keys) = {
+            let manager = self.circuit_manager.lock().await;
+            let circuit = manager
+                .get_circuit(circuit_id)
+                .ok_or(format!("Circuit {circuit_id} not found"))?;
+            let first_hop = circuit
+                .hops
+                .first()
+                .ok_or("Circuit has no hops")?;
+            let entry = LibP2PPeerId::from_bytes(first_hop)
+                .map_err(|e| format!("Invalid entry peer id: {e}"))?;
+            (entry, circuit.hop_keys.clone())
+        };
+
+        if hop_keys.is_empty() {
+            return Err("Circuit has no established hop keys".into());
+        }
+
+        let fragmenter = MessageFragmenter::new();
+        let plan = fragmenter
+            .fragment_message(&payload)
+            .map_err(|e| format!("Fragmentation failed: {e}"))?;
+
+        // Stream 1 is the data stream; stream 0 is circuit control.
+        let stream_id = 1u16;
+
+        for fragment in plan.fragments {
+            let (relay_command, data) = match fragment.fragment_type {
+                FragmentType::Single => (
+                    RelayCommand::DataSingle,
+                    bincode::serialize(&DataSinglePayload {
+                        data: fragment.data,
+                        message_id: Some(plan.message_id),
+                    })
+                    .map_err(|e| format!("Serialization failed: {e}"))?,
+                ),
+                FragmentType::Begin => (
+                    RelayCommand::DataBegin,
+                    bincode::serialize(&DataBeginPayload {
+                        message_id: plan.message_id,
+                        total_fragments: fragment.total_fragments.unwrap_or(plan.total_fragments),
+                        sequence: fragment.sequence,
+                        total_size: fragment.total_size.unwrap_or(plan.total_size),
+                        data: fragment.data,
+                        priority: 0,
+                    })
+                    .map_err(|e| format!("Serialization failed: {e}"))?,
+                ),
+                FragmentType::Middle => (
+                    RelayCommand::DataFragment,
+                    bincode::serialize(&DataFragmentPayload {
+                        message_id: plan.message_id,
+                        sequence: fragment.sequence,
+                        data: fragment.data,
+                    })
+                    .map_err(|e| format!("Serialization failed: {e}"))?,
+                ),
+                FragmentType::End => (
+                    RelayCommand::DataEnd,
+                    bincode::serialize(&DataEndPayload {
+                        message_id: plan.message_id,
+                        sequence: fragment.sequence,
+                        data: fragment.data,
+                        checksum: fragment.checksum,
+                    })
+                    .map_err(|e| format!("Serialization failed: {e}"))?,
+                ),
+            };
+
+            let relay_payload = RelayPayload {
+                relay_command,
+                stream_id,
+                data,
+            };
+
+            // Encrypt with the established hop keys, innermost first (same
+            // order as the circuit builder's extend_circuit).
+            let mut data_bytes = bincode::serialize(&relay_payload)
+                .map_err(|e| format!("Serialization failed: {e}"))?;
+            for key in hop_keys.iter().rev() {
+                data_bytes = encrypt_layer(key, &data_bytes)
+                    .map_err(|e| format!("Encryption failed: {e}"))?;
+            }
+
+            // Prepend the 4-byte length prefix (same pattern as CREATE cells).
+            let payload_len = data_bytes.len() as u32;
+            let mut prefixed = payload_len.to_be_bytes().to_vec();
+            prefixed.extend_from_slice(&data_bytes);
+
+            let cell = Cell::new_u64(circuit_id, CellCommand::Relay, prefixed)
+                .map_err(|e| format!("Cell creation failed: {e}"))?;
+
+            self.send_onion_cell_internal(entry_peer, cell).await?;
+        }
+
         Ok(())
     }
 
