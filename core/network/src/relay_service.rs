@@ -29,7 +29,7 @@ use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::tcp;
 use libp2p::yamux;
 use libp2p::PeerId as LibP2PPeerId;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::OpenOptionsExt;
 use zeroize::Zeroizing;
 use futures::StreamExt;
 use tracing::{debug, info, warn};
@@ -44,6 +44,10 @@ pub struct RelaySwarmConfig {
     pub data_dir: PathBuf,
     /// Relay listen port.
     pub relay_port: u16,
+    /// Host advertised in the relay multiaddr peers use to reach this relay.
+    /// Defaults to loopback for local/testnet runs; set it to the node's
+    /// reachable address for LAN/WAN deployments. Never an unspecified address.
+    pub advertise_host: std::net::Ipv4Addr,
 }
 
 /// Behaviour set for the relay swarm: server-side relay + identify + ping.
@@ -91,28 +95,66 @@ pub fn relay_keypair_path(data_dir: &Path) -> PathBuf {
 
 /// Load the persisted relay keypair, creating and persisting it on first start.
 ///
-/// The file holds libp2p `Keypair::to_protobuf_encoding()` bytes, is written
-/// atomically (tmp file + rename) and enforced to mode 0600. Reads go through
-/// a `zeroize::Zeroizing` buffer so the key material is zeroized at the boundary.
+/// The file holds libp2p `Keypair::to_protobuf_encoding()` bytes. It is created
+/// atomically with `create_new(true)` (no clobber) and mode 0600 from creation
+/// (no write-then-chmod window). Read errors are NOT swallowed: only
+/// `ErrorKind::NotFound` falls through to creation — any other read error
+/// (EACCES, EISDIR, …) is a hard startup error, never a silent identity
+/// regeneration. Reads go through a `zeroize::Zeroizing` buffer so the key
+/// material is zeroized at the boundary.
 pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn Error>> {
     std::fs::create_dir_all(data_dir)?;
     let path = relay_keypair_path(data_dir);
 
-    if let Ok(bytes) = std::fs::read(&path) {
-        let bytes = Zeroizing::new(bytes);
-        let keypair = Keypair::from_protobuf_encoding(&bytes[..])
-            .map_err(|e| format!("corrupt relay keypair at {}: {e}", path.display()))?;
-        return Ok(keypair);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let bytes = Zeroizing::new(bytes);
+            let keypair = Keypair::from_protobuf_encoding(&bytes[..])
+                .map_err(|e| format!("corrupt relay keypair at {}: {e}", path.display()))?;
+            return Ok(keypair);
+        }
+        // Only a missing file means "first start"; anything else is fatal.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to read relay keypair at {}: {}",
+                path.display(),
+                e
+            )
+            .into())
+        }
     }
 
     let keypair = identity::Keypair::generate_ed25519();
     let bytes = Zeroizing::new(keypair.to_protobuf_encoding()?);
 
-    // Atomic write: tmp file + rename, then enforce mode 0600 (hard gate).
-    let tmp = path.with_file_name("relay_keypair.bin.tmp");
-    std::fs::write(&tmp, &bytes[..])?;
-    std::fs::rename(&tmp, &path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    // Atomic create-only write with mode 0600 from creation (no write-then-chmod
+    // window, no clobber).
+    use std::io::Write;
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Lost a race with another process that created the file; re-read
+            // its contents instead of clobbering.
+            let bytes = Zeroizing::new(std::fs::read(&path)?);
+            return Ok(Keypair::from_protobuf_encoding(&bytes[..])
+                .map_err(|e| format!("corrupt relay keypair at {}: {e}", path.display()))?);
+        }
+        Err(e) => {
+            return Err(format!(
+                "failed to create relay keypair at {}: {}",
+                path.display(),
+                e
+            )
+            .into())
+        }
+    };
+    file.write_all(&bytes[..])?;
 
     Ok(keypair)
 }
@@ -215,10 +257,10 @@ impl RelayService {
     }
 
     /// The relay multiaddr peers use to find this node's relay:
-    /// `/ip4/<host>/tcp/<relay-port>/p2p/<relay-peer-id>` (127.0.0.1).
+    /// `/ip4/<advertise_host>/tcp/<relay-port>/p2p/<relay-peer-id>`.
     pub fn relay_multiaddr(&self) -> Multiaddr {
         Multiaddr::empty()
-            .with(Protocol::Ip4(std::net::Ipv4Addr::LOCALHOST))
+            .with(Protocol::Ip4(self.config.advertise_host))
             .with(Protocol::Tcp(self.config.relay_port))
             .with(Protocol::P2p(self.local_peer_id))
     }
@@ -235,6 +277,7 @@ impl RelayService {
         let peer_id = self.local_peer_id;
         let keypair = self.keypair.clone();
         let port = self.config.relay_port;
+        let advertise_host = self.config.advertise_host;
         let state = Arc::clone(&self.state);
         let handle = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -242,7 +285,13 @@ impl RelayService {
                 .enable_all()
                 .build()
                 .expect("Failed to create runtime for relay swarm");
-            rt.block_on(relay_swarm_loop(peer_id, keypair, port, state));
+            rt.block_on(relay_swarm_loop(
+                peer_id,
+                keypair,
+                port,
+                advertise_host,
+                state,
+            ));
         });
         self.thread = Some(handle);
         Ok(())
@@ -254,6 +303,7 @@ async fn relay_swarm_loop(
     peer_id: LibP2PPeerId,
     keypair: Keypair,
     port: u16,
+    advertise_host: std::net::Ipv4Addr,
     state: Arc<Mutex<RelaySwarmState>>,
 ) {
     let noise = match noise::Config::new(&keypair) {
@@ -317,7 +367,12 @@ async fn relay_swarm_loop(
                         if let Ok(mut s) = state.lock() {
                             s.listen_addr = Some(address.clone());
                         }
-                        swarm.add_external_address(address.clone());
+                        // Advertise the configured host, never an unspecified
+                        // (0.0.0.0 / ::) listen address.
+                        let advertised = Multiaddr::empty()
+                            .with(Protocol::Ip4(advertise_host))
+                            .with(Protocol::Tcp(port));
+                        swarm.add_external_address(advertised);
                         swarm.behaviour_mut().relay.set_status(Some(relay::Status::Enable));
                         info!("relay swarm listening on {} {}", address, peer_id);
                     }

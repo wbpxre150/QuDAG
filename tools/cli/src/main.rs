@@ -30,6 +30,8 @@ pub struct NodeConfig {
     pub bootstrap_fail_open: bool,
     /// Relay-service listen port (the second swarm every node runs)
     pub relay_port: u16,
+    /// Host advertised for this node's relay service (never 0.0.0.0).
+    pub advertise_host: std::net::Ipv4Addr,
 }
 
 /// Parse a pinned bootstrap-server key (hex or base64).
@@ -67,6 +69,11 @@ enum Commands {
         /// Relay-service listen port (the second swarm every node runs)
         #[arg(long = "relay-port", default_value = "8001")]
         relay_port: u16,
+
+        /// Address advertised for this node's relay service. Set this for
+        /// LAN/WAN deployments; the default only works for local testnets.
+        #[arg(long = "advertise-host", default_value = "127.0.0.1")]
+        advertise_host: std::net::Ipv4Addr,
 
         /// Data directory
         #[arg(short, long)]
@@ -160,6 +167,10 @@ enum Commands {
         /// Relay-service listen port (the second swarm every node runs)
         #[arg(long = "relay-port", default_value = "8001")]
         relay_port: u16,
+
+        /// Address advertised for this node's relay service
+        #[arg(long = "advertise-host", default_value = "127.0.0.1")]
+        advertise_host: std::net::Ipv4Addr,
     },
 
     /// Get node status
@@ -749,6 +760,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bootstrap_server_key,
             bootstrap_fail_open,
             relay_port,
+            advertise_host,
             background,
         } => {
             // Set log level
@@ -796,6 +808,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bootstrap_server_keys: parse_bootstrap_keys(&bootstrap_server_key)?,
                     bootstrap_fail_open,
                     relay_port,
+                    advertise_host,
                 };
 
                 // Start the real node
@@ -872,6 +885,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bootstrap_server_key,
             bootstrap_fail_open,
             relay_port,
+            advertise_host,
         } => {
             // This is the actual node process that runs
             info!("Running QuDAG node process on port {}", port);
@@ -885,6 +899,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 bootstrap_server_keys: parse_bootstrap_keys(&bootstrap_server_key)?,
                 bootstrap_fail_open,
                 relay_port,
+                advertise_host,
             };
 
             // Start the real node runner
@@ -2025,6 +2040,7 @@ async fn run_node(node_config: NodeConfig) -> Result<(), Box<dyn std::error::Err
     let relay_config = qudag_network::relay_service::RelaySwarmConfig {
         data_dir: node_config.data_dir.clone(),
         relay_port: node_config.relay_port,
+advertise_host: node_config.advertise_host,
     };
     let mut relay_service = qudag_network::relay_service::RelayService::new(relay_config)
         .map_err(|e| format!("Failed to create relay service: {}", e))?;

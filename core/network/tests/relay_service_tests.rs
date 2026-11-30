@@ -160,6 +160,7 @@ async fn test_reservation_accepted_on_relay_swarm() {
     let config = RelaySwarmConfig {
         data_dir: dir.clone(),
         relay_port: 0,
+advertise_host: std::net::Ipv4Addr::LOCALHOST,
     };
     let mut service = RelayService::new(config).unwrap();
     service.start().unwrap();
@@ -197,6 +198,7 @@ async fn test_circuit_carried_for_third_peer() {
     let config = RelaySwarmConfig {
         data_dir: dir.clone(),
         relay_port: 0,
+advertise_host: std::net::Ipv4Addr::LOCALHOST,
     };
     let mut service = RelayService::new(config).unwrap();
     service.start().unwrap();
@@ -260,6 +262,7 @@ fn test_relay_keypair_persisted() {
     let config = RelaySwarmConfig {
         data_dir: dir.clone(),
         relay_port: 0,
+advertise_host: std::net::Ipv4Addr::LOCALHOST,
     };
 
     let service_a = RelayService::new(config.clone()).unwrap();

@@ -211,6 +211,7 @@ impl NodeRunner {
         let relay_config = qudag_network::relay_service::RelaySwarmConfig {
             data_dir: self.config.data_dir.clone(),
             relay_port: self.config.p2p_config.relay_port,
+advertise_host: std::net::Ipv4Addr::LOCALHOST,
         };
         let mut relay_service = qudag_network::relay_service::RelayService::new(relay_config)
             .map_err(|e| NodeRunnerError::NetworkError(e.to_string()))?;

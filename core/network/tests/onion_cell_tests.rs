@@ -100,3 +100,82 @@ fn test_max_message_size_1mb_enforced() {
         err
     );
 }
+
+#[tokio::test]
+async fn test_reassembler_rejects_invalid_sequence_and_byte_budget() {
+    let reassembler = MessageReassembler::new();
+    let message_id = MessageId::new();
+
+    // Begin fragment: 40 bytes of a 120-byte, 3-fragment message.
+    let result = reassembler
+        .insert_fragment(
+            FragmentType::Begin,
+            message_id,
+            0,
+            vec![0xA1; 40],
+            1,
+            Some(3),
+            Some(120),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, InsertResult::Buffered { .. }));
+
+    // A sequence >= total_fragments must be rejected outright.
+    let err = reassembler
+        .insert_fragment(
+            FragmentType::Middle,
+            message_id,
+            3,
+            vec![0xA2; 10],
+            1,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ReassemblyError::InvalidSequence(3)),
+        "sequence >= total_fragments must be rejected, got {:?}",
+        err
+    );
+
+    // Fill to 80 of the 120 declared bytes: still within budget.
+    let result = reassembler
+        .insert_fragment(
+            FragmentType::Middle,
+            message_id,
+            1,
+            vec![0xA3; 40],
+            1,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, InsertResult::Buffered { .. }));
+
+    // 80 + 60 = 140 > the 120 bytes the Begin fragment declared: rejected,
+    // so a sender cannot push unbounded bytes into one message id.
+    let err = reassembler
+        .insert_fragment(
+            FragmentType::Middle,
+            message_id,
+            2,
+            vec![0xA4; 60],
+            1,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ReassemblyError::TotalSizeMismatch { .. }),
+        "a byte total beyond the declared total_size must be rejected, got {:?}",
+        err
+    );
+}

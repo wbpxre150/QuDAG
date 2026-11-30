@@ -281,6 +281,9 @@ impl Default for NetworkConfig {
     }
 }
 
+/// Maximum number of relays this node will hold reservations on.
+const MAX_RESERVED_RELAYS: usize = 4;
+
 /// Request-response protocol for custom messages
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuDagRequest {
@@ -541,6 +544,9 @@ pub struct P2PNode {
     circuit_builder: Arc<CircuitBuilder>,
     /// Relay handler (owns per-circuit hop state; CREATE/EXTEND/RELAY)
     relay_handler: Arc<RelayHandler>,
+    /// Bounds concurrent relay-handler tasks so a cell flood cannot spawn
+    /// unbounded work on the event loop.
+    cell_task_permits: Arc<tokio::sync::Semaphore>,
     /// Pending app-layer response forwarders: id -> the real inbound channel.
     pending_app_responses: HashMap<u64, request_response::ResponseChannel<QuDagResponse>>,
     /// Forwarder channel sender (spawned tasks forward app answers here)
@@ -1012,6 +1018,7 @@ impl P2PNode {
             local_peer_id,
             Duration::from_secs(5),
         ));
+        let cell_task_permits = Arc::new(tokio::sync::Semaphore::new(64));
 
         // Initialize message chunker (disabled for initial release)
         // let chunker_config = ChunkerConfig {
@@ -1042,6 +1049,7 @@ impl P2PNode {
             onion_router,
             circuit_builder,
             relay_handler,
+            cell_task_permits,
             pending_app_responses: HashMap::new(),
             app_response_forwarder_tx,
             app_response_forwarder_rx,
@@ -1552,6 +1560,32 @@ impl P2PNode {
                         };
                     }
                     if let Some(best) = best {
+                        // Only reserve on relays discovered through the DHT
+                        // (kad routing table), never merely because a peer
+                        // advertised a port that happens to match ours: a
+                        // malicious peer could otherwise make this node
+                        // reachable through itself. Also cap the count.
+                        let known_via_dht = self
+                            .swarm
+                            .behaviour_mut()
+                            .kademlia
+                            .kbuckets()
+                            .any(|bucket| {
+                                bucket
+                                    .iter()
+                                    .any(|entry| entry.node.key.preimage() == &peer_id)
+                            });
+                        if !known_via_dht {
+                            debug!(
+                                "Ignoring relay advertisement from {} (not a DHT-discovered relay)",
+                                peer_id
+                            );
+                        } else if self.reserved_relay_peers.len() >= MAX_RESERVED_RELAYS {
+                            debug!(
+                                "Ignoring relay advertisement from {} (reservation cap {})",
+                                peer_id, MAX_RESERVED_RELAYS
+                            );
+                        } else {
                         let mut circuit_addr = best.clone();
                         circuit_addr.push(Protocol::P2p(peer_id));
                         circuit_addr.push(Protocol::P2pCircuit);
@@ -1562,6 +1596,7 @@ impl P2PNode {
                             Err(e) => {
                                 warn!("Failed to reserve circuit on relay {}: {}", circuit_addr, e);
                             }
+                        }
                         }
                     }
                 }
@@ -1749,13 +1784,24 @@ impl P2PNode {
                                     // Route the cell through the relay handler
                                     // (CREATE/EXTEND/RELAY). Spawned so the event
                                     // loop never blocks on handler work.
-                                    let handler = self.relay_handler.clone();
-                                    let cell_clone = cell.clone();
-                                    tokio::spawn(async move {
-                                        if let Err(e) = handler.handle_cell(cell_clone, peer).await {
-                                            warn!("Relay handler cell handling failed from {}: {}", peer, e);
+                                    match self.cell_task_permits.clone().try_acquire_owned() {
+                                        Ok(permit) => {
+                                            let handler = self.relay_handler.clone();
+                                            let cell_clone = cell.clone();
+                                            tokio::spawn(async move {
+                                                let _permit = permit;
+                                                if let Err(e) = handler.handle_cell(cell_clone, peer).await {
+                                                    warn!("Relay handler cell handling failed from {}: {}", peer, e);
+                                                }
+                                            });
                                         }
-                                    });
+                                        Err(_) => {
+                                            warn!(
+                                                "Dropping onion cell from {}: relay handler concurrency limit reached",
+                                                peer
+                                            );
+                                        }
+                                    }
                                     self.event_tx.send(P2PEvent::OnionMessageReceived {
                                         peer_id: peer,
                                         cell,

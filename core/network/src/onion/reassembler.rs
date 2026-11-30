@@ -64,6 +64,9 @@ pub struct ReassemblyState {
     /// Total message size (from DataBegin)
     pub total_size: u32,
 
+    /// Bytes of fragment payload received so far for this message
+    pub received_bytes: usize,
+
     /// Received fragments (sequence number → data)
     pub fragments: HashMap<u16, Vec<u8>>,
 
@@ -241,6 +244,8 @@ impl MessageReassembler {
                 last_activity: Instant::now(),
                 checksum: None,
                 priority: 0,
+
+                received_bytes: 0,
             }
         });
 
@@ -296,8 +301,26 @@ impl MessageReassembler {
             return Ok(InsertResult::Duplicate);
         }
 
+        // Reject invalid sequence numbers once the Begin fragment has pinned
+        // total_fragments, and enforce the running byte budget so a sender
+        // cannot push unbounded distinct fragments into one message id.
+        if state.total_fragments > 0 && sequence >= state.total_fragments {
+            return Err(ReassemblyError::InvalidSequence(sequence));
+        }
+        let new_bytes = state.received_bytes + data.len();
+        if new_bytes > self.config.max_message_size {
+            return Err(ReassemblyError::MessageTooLarge(new_bytes));
+        }
+        if state.total_size > 0 && new_bytes > state.total_size as usize {
+            return Err(ReassemblyError::TotalSizeMismatch {
+                expected: state.total_size as usize,
+                actual: new_bytes,
+            });
+        }
+
         // Store fragment
         state.fragments.insert(sequence, data);
+        state.received_bytes = new_bytes;
         state.circuit_sources.insert(sequence, circuit_id);
         state.last_activity = Instant::now();
 

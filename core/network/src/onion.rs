@@ -72,6 +72,10 @@ pub enum OnionError {
     #[error("timing constraint violated: {0}")]
     TimingError(String),
 
+    /// A relay-side resource bound was exceeded (circuits, per-peer caps, rate)
+    #[error("resource limit exceeded: {0}")]
+    ResourceLimit(String),
+
     /// Invalid payload
     #[error("invalid payload: {0}")]
     InvalidPayload(String),

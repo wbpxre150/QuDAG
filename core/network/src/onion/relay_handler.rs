@@ -79,6 +79,32 @@ pub struct RelayCircuit {
 ///
 /// Cheap to clone (all state is shared); designed to be spawned per inbound
 /// cell so the node event loop never blocks on handler work.
+/// Resource bounds for the relay service. Every node relays, so these caps are
+/// what stops a remote peer from exhausting memory or CPU through CREATE cells
+/// (each CREATE costs one ML-KEM-768 encapsulation).
+#[derive(Debug, Clone)]
+pub struct RelayLimits {
+    /// Maximum concurrently tracked circuits.
+    pub max_circuits: usize,
+    /// Maximum concurrently tracked circuits per previous hop.
+    pub max_circuits_per_peer: usize,
+    /// Maximum CREATE cells accepted per peer per minute.
+    pub creates_per_minute_per_peer: u32,
+    /// Circuits idle for longer than this are swept.
+    pub max_idle: Duration,
+}
+
+impl Default for RelayLimits {
+    fn default() -> Self {
+        Self {
+            max_circuits: 128,
+            max_circuits_per_peer: 4,
+            creates_per_minute_per_peer: 30,
+            max_idle: Duration::from_secs(120),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RelayHandler {
     /// P2P handle used to send cells.
@@ -97,6 +123,10 @@ pub struct RelayHandler {
     local_peer_id: LibP2PPeerId,
     /// Bounded wait for each CREATED response during EXTEND.
     wait_timeout: Duration,
+    /// Resource bounds (circuits, per-peer caps, CREATE rate).
+    limits: RelayLimits,
+    /// Rolling per-peer CREATE windows: (count, window_start).
+    create_windows: Arc<RwLock<HashMap<LibP2PPeerId, (u32, Instant)>>>,
 }
 
 impl RelayHandler {
@@ -118,7 +148,81 @@ impl RelayHandler {
             event_tx,
             local_peer_id,
             wait_timeout: wait_timeout.max(Duration::from_millis(1)),
+            limits: RelayLimits::default(),
+            create_windows: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Override the relay resource bounds.
+    pub fn with_limits(mut self, limits: RelayLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Sweep circuits that have been idle beyond `max_idle`, plus any
+    /// reverse-map entries pointing at them. Bounded work: called from the
+    /// CREATE path so no background task is needed.
+    pub async fn sweep_idle_circuits(&self) {
+        let max_idle = self.limits.max_idle;
+        let now = Instant::now();
+        let mut stale: Vec<u32> = Vec::new();
+        {
+            let circuits = self.circuits.read().await;
+            for (id, circuit) in circuits.iter() {
+                if now.duration_since(circuit.last_activity) > max_idle {
+                    stale.push(*id);
+                }
+            }
+        }
+        if stale.is_empty() {
+            return;
+        }
+        {
+            let mut circuits = self.circuits.write().await;
+            for id in &stale {
+                circuits.remove(id);
+            }
+        }
+        let mut reverse = self.circuit_id_reverse_map.write().await;
+        reverse.retain(|_, ours| !stale.contains(ours));
+        debug!("Swept {} idle relay circuits", stale.len());
+    }
+
+    /// Enforce the CREATE admission bounds (rate, total, per-peer) for `peer_id`.
+    async fn admit_create(&self, peer_id: LibP2PPeerId) -> Result<(), OnionError> {
+        // Rolling one-minute window per peer.
+        {
+            let mut windows = self.create_windows.write().await;
+            let entry = windows
+                .entry(peer_id)
+                .or_insert((0, Instant::now()));
+            if entry.1.elapsed() > Duration::from_secs(60) {
+                *entry = (0, Instant::now());
+            }
+            if entry.0 >= self.limits.creates_per_minute_per_peer {
+                return Err(OnionError::ResourceLimit(format!(
+                    "CREATE rate limit exceeded for peer {}",
+                    peer_id
+                )));
+            }
+            entry.0 += 1;
+        }
+
+        let circuits = self.circuits.read().await;
+        if circuits.len() >= self.limits.max_circuits {
+            return Err(OnionError::ResourceLimit(format!(
+                "relay circuit table full ({} circuits)",
+                circuits.len()
+            )));
+        }
+        let per_peer = circuits.values().filter(|c| c.prev_hop == peer_id).count();
+        if per_peer >= self.limits.max_circuits_per_peer {
+            return Err(OnionError::ResourceLimit(format!(
+                "per-peer circuit limit reached for {}",
+                peer_id
+            )));
+        }
+        Ok(())
     }
 
     /// Shared exit node (for inspection/tests).
@@ -152,6 +256,10 @@ impl RelayHandler {
     /// key exactly as the circuit builder does (`derive_symmetric_key` over
     /// the shared secret), stores the circuit, and answers with CREATED.
     pub async fn handle_create_cell(&self, cell: Cell, peer_id: LibP2PPeerId) -> Result<(), OnionError> {
+        // Admission control before the expensive ML-KEM encapsulation.
+        self.sweep_idle_circuits().await;
+        self.admit_create(peer_id).await?;
+
         let create_payload: CreatePayload = cell
             .decode_payload()
             .map_err(|e| OnionError::InvalidFormat(format!("Failed to decode CREATE payload: {e}")))?;
