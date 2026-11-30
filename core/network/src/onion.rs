@@ -10,6 +10,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::Mutex as TokioMutex;
 
+pub mod cell_events;
+pub mod cells;
+pub mod fragmenter;
+pub mod reassembler;
+
+pub use cell_events::{CellEvent, CellExpectation, CellReceptionError, CellReceptionManager};
+pub use cells::{
+    BeginPayload, CELL_HEADER_SIZE, CELL_PAYLOAD_SIZE, CELL_SIZE, Cell, CellCommand, CellError,
+    ConnectedPayload, CreatePayload, CreatedPayload, DataBeginPayload, DataEndPayload,
+    DataFragmentPayload, DataSinglePayload, DestroyPayload, DestroyReason, EndPayload, EndReason,
+    ErrorCode, ErrorContext, ErrorPayload, ExtendedPayload, ExtendPayload, FragmentCircuitMap,
+    FRAGMENT_PAYLOAD_SIZE, FRAGMENT_TIMEOUT_SECS, HandshakeType, MAX_FRAGMENTS_PER_MESSAGE,
+    MAX_MESSAGE_SIZE, MAX_PENDING_MESSAGES, MessageId, RecoveryAction, RelayCommand,
+    RelayErrorPayload, RelayPayload, SINGLE_CELL_THRESHOLD, StreamFlags,
+};
+pub use fragmenter::{Fragment, FragmentPlan, FragmentType, MessageFragmenter};
+pub use reassembler::{
+    InsertResult, MessageReassembler, PendingMessageInfo, ReassemblerConfig, ReassemblyError,
+    ReassemblyMetrics, ReassemblyState,
+};
+
 /// Error types for onion routing operations
 #[derive(Error, Debug)]
 pub enum OnionError {
@@ -40,6 +61,18 @@ pub enum OnionError {
     /// Timing constraint violation
     #[error("timing constraint violated: {0}")]
     TimingError(String),
+
+    /// Invalid payload
+    #[error("invalid payload: {0}")]
+    InvalidPayload(String),
+
+    /// Message too large for the fragmenter
+    #[error("message too large: {size} bytes (max {max_size})")]
+    MessageTooLarge { size: usize, max_size: usize },
+
+    /// Too many fragments for one message
+    #[error("too many fragments: {count} (max {max_count})")]
+    TooManyFragments { count: u16, max_count: u16 },
 }
 
 /// Onion routing layer containing encrypted next hop information

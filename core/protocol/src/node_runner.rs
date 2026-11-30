@@ -380,8 +380,8 @@ impl NodeRunner {
             } => {
                 debug!("Received request from peer {}: {:?}", peer_id, request);
                 // TODO: Handle custom requests
-                let response = QuDagResponse {
-                    request_id: request.request_id,
+                let response = QuDagResponse::Message {
+                    request_id: request.request_id(),
                     payload: vec![],
                 };
                 let _ = channel.send(response);

@@ -114,6 +114,7 @@ use tracing::{debug, info, warn};
 
 use crate::dht_validation::{ValidationConfig, ValidatingRecordStore};
 use crate::routing::Router;
+use crate::onion::{Cell, CellReceptionManager};
 // Optimization features disabled for initial release
 // use crate::optimized::message_chunking::{MessageChunker, ChunkerConfig, ChunkedMessage};
 use crate::types::{MessagePriority, NetworkMessage};
@@ -199,15 +200,43 @@ impl Default for NetworkConfig {
 
 /// Request-response protocol for custom messages
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuDagRequest {
-    pub request_id: String,
-    pub payload: Vec<u8>,
+pub enum QuDagRequest {
+    /// Generic message with payload
+    Message {
+        request_id: String,
+        payload: Vec<u8>,
+    },
+    /// Onion routing cell carried over the request-response protocol (Phase 3a)
+    OnionMessage(Vec<u8>),
+}
+
+impl QuDagRequest {
+    /// Returns the request id; onion cells carry none, so a fresh id is synthesized.
+    pub fn request_id(&self) -> String {
+        match self {
+            QuDagRequest::Message { request_id, .. } => request_id.clone(),
+            QuDagRequest::OnionMessage(_) => format!("onion:{}", uuid::Uuid::new_v4()),
+        }
+    }
+
+    /// Returns the raw payload bytes of the request.
+    pub fn payload(&self) -> &[u8] {
+        match self {
+            QuDagRequest::Message { payload, .. } => payload,
+            QuDagRequest::OnionMessage(payload) => payload,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuDagResponse {
-    pub request_id: String,
-    pub payload: Vec<u8>,
+pub enum QuDagResponse {
+    /// Generic response with payload
+    Message {
+        request_id: String,
+        payload: Vec<u8>,
+    },
+    /// Success acknowledgement with an optional payload
+    Success(Vec<u8>),
 }
 
 /// Combined network behaviour for the P2P node
@@ -256,6 +285,12 @@ pub enum P2PCommand {
         peer_id: LibP2PPeerId,
         request: QuDagRequest,
         response: oneshot::Sender<Result<QuDagResponse, Box<dyn Error + Send + Sync>>>,
+    },
+    /// Send an onion cell to a peer
+    SendOnionMessage {
+        peer_id: LibP2PPeerId,
+        cell: Cell,
+        response: oneshot::Sender<Result<(), Box<dyn Error + Send + Sync>>>,
     },
     /// Dial a peer
     Dial {
@@ -324,6 +359,11 @@ pub enum P2PEvent {
         peer_id: LibP2PPeerId,
         response: QuDagResponse,
     },
+    /// Onion cell received
+    OnionMessageReceived {
+        peer_id: LibP2PPeerId,
+        cell: Cell,
+    },
     /// Routing table updated
     RoutingTableUpdated,
 }
@@ -355,6 +395,8 @@ pub struct P2PNode {
     metrics: Option<()>, // TODO: Use proper metrics type
     /// Network configuration
     config: NetworkConfig,
+    /// Shared cell reception manager for onion cells
+    cell_reception: Arc<CellReceptionManager>,
     // Message chunker for large messages (disabled for initial release)
     // message_chunker: MessageChunker,
 }
@@ -366,9 +408,32 @@ pub struct P2PHandle {
     command_tx: mpsc::UnboundedSender<P2PCommand>,
     /// Event channel receiver (cloned for each handle)
     event_rx: Arc<Mutex<mpsc::UnboundedReceiver<P2PEvent>>>,
+    /// Shared cell reception manager
+    cell_reception: Arc<CellReceptionManager>,
 }
 
 impl P2PHandle {
+    /// Get the shared cell reception manager
+    pub fn cell_reception(&self) -> Arc<CellReceptionManager> {
+        Arc::clone(&self.cell_reception)
+    }
+
+    /// Send an onion cell to a peer
+    pub async fn send_onion_cell(
+        &self,
+        peer_id: LibP2PPeerId,
+        cell: Cell,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(P2PCommand::SendOnionMessage {
+                peer_id,
+                cell,
+                response: tx,
+            })
+            .map_err(|_| "P2P node offline")?;
+        rx.await.map_err(|_| "Command failed")?
+    }
     /// Subscribe to a gossipsub topic
     pub async fn subscribe(&self, topic: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
         let (tx, rx) = oneshot::channel();
@@ -600,7 +665,7 @@ impl P2PNode {
         // Set up other protocols
         let ping = ping::Behaviour::new(ping::Config::new());
         let identify = identify::Behaviour::new(identify::Config::new(
-            "/qudag/1.0.0".to_string(),
+            "/qudag/2.0.0".to_string(),
             local_key.public(),
         ));
 
@@ -609,7 +674,7 @@ impl P2PNode {
 
         // Set up request-response protocol
         let protocols = std::iter::once((
-            StreamProtocol::new("/qudag/req/1.0.0"),
+            StreamProtocol::new("/qudag/req/2.0.0"),
             ProtocolSupport::Full,
         ));
         let request_response =
@@ -650,11 +715,14 @@ impl P2PNode {
         } else {
             None
         };
+        // Create the shared cell reception manager for onion cells
+        let cell_reception = Arc::new(CellReceptionManager::new());
 
         // Create the handle
         let handle = P2PHandle {
             command_tx,
             event_rx: Arc::new(Mutex::new(event_rx)),
+            cell_reception: Arc::clone(&cell_reception),
         };
 
         // Initialize message chunker (disabled for initial release)
@@ -679,6 +747,7 @@ impl P2PNode {
             pending_dht_gets: HashMap::new(),
             metrics,
             config,
+            cell_reception,
             // message_chunker,
         };
 
@@ -1141,26 +1210,56 @@ impl P2PNode {
                 request_response::Message::Request {
                     request, channel, ..
                 } => {
-                    // Handle the request and prepare response
-                    let response = QuDagResponse {
-                        request_id: request.request_id.clone(),
-                        payload: vec![], // TODO: Process request and generate actual response
-                    };
+                    match request {
+                        QuDagRequest::OnionMessage(bytes) => {
+                            // Decode the onion cell; a cell is exactly CELL_SIZE bytes.
+                            match Cell::decode(&bytes) {
+                                Ok(cell) => {
+                                    self.cell_reception.notify_cell_received(cell.clone()).await;
+                                    self.event_tx.send(P2PEvent::OnionMessageReceived {
+                                        peer_id: peer,
+                                        cell,
+                                    })?;
+                                }
+                                Err(e) => {
+                                    warn!("Dropping undecodable onion cell from {}: {}", peer, e);
+                                }
+                            }
 
-                    // Send the response back directly
-                    self.swarm
-                        .behaviour_mut()
-                        .request_response
-                        .send_response(channel, response)
-                        .map_err(|_| "Failed to send response")?;
+                            // Protocol-level ack; relay semantics are handled above.
+                            let response = QuDagResponse::Success(vec![]);
+                            self.swarm
+                                .behaviour_mut()
+                                .request_response
+                                .send_response(channel, response)
+                                .map_err(|_| "Failed to send response")?;
+                        }
+                        QuDagRequest::Message { request_id, .. } => {
+                            // Handle the request and prepare response
+                            let response = QuDagResponse::Message {
+                                request_id: request_id.clone(),
+                                payload: vec![], // TODO: Process request and generate actual response
+                            };
 
-                    // Also emit event for the application layer
-                    let (tx, _rx) = oneshot::channel();
-                    self.event_tx.send(P2PEvent::RequestReceived {
-                        peer_id: peer,
-                        request,
-                        channel: tx,
-                    })?;
+                            // Send the response back directly
+                            self.swarm
+                                .behaviour_mut()
+                                .request_response
+                                .send_response(channel, response)
+                                .map_err(|_| "Failed to send response")?;
+
+                            // Also emit event for the application layer
+                            let (tx, _rx) = oneshot::channel();
+                            self.event_tx.send(P2PEvent::RequestReceived {
+                                peer_id: peer,
+                                request: QuDagRequest::Message {
+                                    request_id,
+                                    payload: Vec::new(),
+                                },
+                                channel: tx,
+                            })?;
+                        }
+                    }
                 }
                 request_response::Message::Response {
                     request_id,
@@ -1224,6 +1323,14 @@ impl P2PNode {
                 response,
             } => {
                 let result = self.send_request_internal(peer_id, request).await;
+                let _ = response.send(result);
+            }
+            P2PCommand::SendOnionMessage {
+                peer_id,
+                cell,
+                response,
+            } => {
+                let result = self.send_onion_cell_internal(peer_id, cell).await;
                 let _ = response.send(result);
             }
             P2PCommand::Dial { addr, response } => {
@@ -1326,14 +1433,14 @@ impl P2PNode {
         peer_id: LibP2PPeerId,
         request: QuDagRequest,
     ) -> Result<QuDagResponse, Box<dyn Error + Send + Sync>> {
-        let request_id = request.request_id.clone();
+        let request_id = request.request_id();
 
         // Check if message needs chunking
         let network_message = NetworkMessage {
-            id: request.request_id.clone(),
+            id: request.request_id(),
             source: vec![0],      // Placeholder source
             destination: vec![0], // Placeholder destination
-            payload: request.payload.clone(),
+            payload: request.payload().to_vec(),
             priority: MessagePriority::Normal,
             ttl: Duration::from_secs(60),
         };
@@ -1343,7 +1450,7 @@ impl P2PNode {
         //     .map_err(|e| format!("Chunking error: {:?}", e))?;
 
         // Send message directly without chunking
-        let request = QuDagRequest {
+        let request = QuDagRequest::Message {
             request_id: request_id.clone(),
             payload: bincode::serialize(&network_message)
                 .map_err(|e| format!("Serialization error: {}", e))?,
@@ -1367,6 +1474,23 @@ impl P2PNode {
                 Err("Request timeout".into())
             }
         }
+    }
+
+    /// Internal send onion cell method
+    async fn send_onion_cell_internal(
+        &mut self,
+        peer_id: LibP2PPeerId,
+        cell: Cell,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let request = QuDagRequest::OnionMessage(cell.encode());
+
+        self.swarm
+            .behaviour_mut()
+            .request_response
+            .send_request(&peer_id, request);
+
+        debug!("Sent onion cell to peer: {:?}", peer_id);
+        Ok(())
     }
 
     /// Internal dial method
