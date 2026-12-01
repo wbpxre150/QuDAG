@@ -37,6 +37,11 @@ jobs:
       - name: Run cargo audit
         run: cargo audit
 
+      # CI's cargo-deny run checks licenses/bans only, so this script is what
+      # enforces advisory ignore parity between the two files.
+      - name: Check audit/deny ignore parity
+        run: bash scripts/check-audit-ignores.sh
+
       - name: Generate audit report
         if: always()
         run: cargo audit --json > audit-report.json || true

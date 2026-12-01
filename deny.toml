@@ -21,9 +21,10 @@ yanked = "warn"
 # libz-sys, pqcrypto-mldsa, pqcrypto-mlkem, quinn-udp, url) are pre-existing at
 # 8b511a7 (Cargo.lock unchanged since 5f5e9fa); their fixes need dependency
 # changes outside this branch's scope, so each is accepted with a tracked
-# follow-up upgrade. The advisory ignore list is mirrored in .cargo/audit.toml
-# (only that file feeds `cargo audit --deny warnings`). Remove an entry when its
-# migration or upgrade lands.
+# follow-up upgrade. .cargo/audit.toml is the single source of truth for
+# advisory ignores (only that file feeds `cargo audit --deny warnings`);
+# scripts/check-audit-ignores.sh verifies this list stays in parity with it.
+# Remove an entry when its migration or upgrade lands.
 ignore = [
   # bincode 1.3.3: serialises DAG vertices, protocol messages and vault
   # records in qudag-dag/network/protocol/vault-core/exchange-core/mcp.
@@ -37,8 +38,18 @@ ignore = [
   # behind its feature until one exists or it is dropped.
   { id = "RUSTSEC-2026-0161", reason = "pqcrypto-mlkem unmaintained; migration to RustCrypto ml-kem is tracked; see docs/p2p-consolidation-v2.md, \"pqcrypto → RustCrypto ml-dsa / ml-kem migration\"" },
   { id = "RUSTSEC-2026-0162", reason = "pqcrypto-traits unmaintained; removed with the pqcrypto migration; see docs/p2p-consolidation-v2.md, \"pqcrypto → RustCrypto ml-dsa / ml-kem migration\"" },
+  { id = "RUSTSEC-2026-0163", reason = "pqcrypto-internals unmaintained; removed with the pqcrypto migration; see docs/p2p-consolidation-v2.md, \"pqcrypto → RustCrypto ml-dsa / ml-kem migration\"" },
   { id = "RUSTSEC-2026-0166", reason = "pqcrypto-mldsa unmaintained; migration to RustCrypto ml-dsa is tracked; see docs/p2p-consolidation-v2.md, \"pqcrypto → RustCrypto ml-dsa / ml-kem migration\"" },
   { id = "RUSTSEC-2026-0168", reason = "pqcrypto-hqc unmaintained; no maintained HQC crate yet; see docs/p2p-consolidation-v2.md, \"pqcrypto → RustCrypto ml-dsa / ml-kem migration\"" },
+  # fxhash (RUSTSEC-2025-0057) and instant (RUSTSEC-2024-0384) are pulled in
+  # via sled 0.34 in qudag-vault-core (migration tracked); paste
+  # (RUSTSEC-2024-0436) is a proc-macro via libp2p if-watch/netlink (upstream);
+  # wee_alloc (RUSTSEC-2022-0054) is the optional qudag-wasm feature, dropped
+  # in the next breaking release.
+  { id = "RUSTSEC-2025-0057", reason = "fxhash unmaintained; via sled 0.34 in qudag-vault-core; vault store migration off sled is tracked" },
+  { id = "RUSTSEC-2024-0384", reason = "instant unmaintained; via sled 0.34 (parking_lot 0.11); same sled migration" },
+  { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; proc-macro via libp2p if-watch/netlink; upstream fix tracked" },
+  { id = "RUSTSEC-2022-0054", reason = "wee_alloc unmaintained; optional `wee_alloc` feature of qudag-wasm; drop the feature in the next breaking release" },
   # chrono 0.4.45: unmaintained, no fixed upgrade available. Locked under
   # qudag-mcp and qudag-vault-core; the upstream fix needs a dependency bump
   # out of scope here (parent-approved ignore), migration tracked.
