@@ -367,11 +367,9 @@ pub trait DhtClient: Send + Sync {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DarkResolverError>;
     /// Retrieve a value from the DHT resolving only on a remote hit
     /// (libp2p-kad 0.49 `get_record` answers local-first; implementations
-    /// override to ignore `peer == None` local-store hits). Defaults to
-    /// delegating to `get`.
-    fn get_remote(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DarkResolverError> {
-        self.get(key)
-    }
+    /// must ignore `peer == None` local-store hits). Required so no adapter
+    /// can silently fall back to a local-only read.
+    fn get_remote(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DarkResolverError>;
     /// Remove a value from the DHT
     fn remove(&self, key: &[u8]) -> Result<(), DarkResolverError>;
 }
@@ -1018,6 +1016,11 @@ mod tests {
                 .read()
                 .map_err(|_| DarkResolverError::StorageError)?;
             Ok(storage.get(key).cloned())
+        }
+
+        // Intentionally shares the local path: unit tests do not exercise remote read-back.
+        fn get_remote(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DarkResolverError> {
+            self.get(key)
         }
 
         fn remove(&self, key: &[u8]) -> Result<(), DarkResolverError> {

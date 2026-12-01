@@ -38,6 +38,11 @@ impl DhtClient for MockDhtClient {
         info!("DHT: Retrieved {:?} bytes from key", result.as_ref().map(|v| v.len()));
         Ok(result)
     }
+
+    // Intentionally shares the local path: the example does not exercise remote read-back.
+    fn get_remote(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DarkResolverError> {
+        self.get(key)
+    }
     
     fn remove(&self, key: &[u8]) -> Result<(), DarkResolverError> {
         let mut storage = self.storage.write()
