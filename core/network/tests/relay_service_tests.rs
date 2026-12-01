@@ -815,8 +815,16 @@ async fn test_extend_refreshes_last_activity() {
         max_idle: Duration::from_secs(10),
         ..Default::default()
     };
-    let ctx = start_relay_test_context(true, limits).await;
-    let peer_c = ctx.peer_c.expect("node C started");
+    // No node C: the EXTEND's next hop below is a random PeerId that is NOT
+    // connected to the relay node, so no CREATED can ever arrive and the
+    // pre-existing post-CREATED assignment (c.last_activity = Instant::now()
+    // in extend_circuit) is never reached. The EXTEND-receipt touch
+    // (touch_last_activity, right after the circuit snapshot) is the ONLY
+    // thing that can move last_activity forward.
+    //
+    // Mutation check: commenting out that receipt touch in extend_circuit
+    // (onion/relay_handler.rs) MUST make this test fail.
+    let ctx = start_relay_test_context(false, limits).await;
     let peer_b = ctx.peer_b;
 
     assert!(send_create(&ctx.handler, 1, peer_b).await.is_ok());
@@ -826,13 +834,16 @@ async fn test_extend_refreshes_last_activity() {
         .expect("circuit 1 not tracked");
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    // Drive an EXTEND at the handler from B toward C, mirroring the CREATE
-    // cell construction above. The receipt touch must move last_activity
-    // forward even though the EXTEND itself may time out waiting for a
-    // CREATED (that outcome is expected and irrelevant here).
+    // Drive an EXTEND at the handler from B toward a next hop that is NOT
+    // connected to the relay node. The relay's CREATE send to that peer
+    // errors (or the ~5 s CREATED wait times out); either way the
+    // post-CREATED last_activity assignment is unreachable, so the receipt
+    // touch is the only thing that can move last_activity forward.
+    let unreachable_next_hop =
+        PeerId::from(libp2p::identity::Keypair::generate_ed25519().public());
     let (public_key, _secret_key) = MlKem768::keygen().unwrap();
     let extend_payload = ExtendPayload {
-        next_hop: peer_c.to_bytes(),
+        next_hop: unreachable_next_hop.to_bytes(),
         next_hop_addr: String::new(),
         mlkem_public_key: public_key.as_bytes().to_vec(),
         handshake_type: HandshakeType::MlKem768,
