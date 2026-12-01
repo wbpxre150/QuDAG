@@ -13,7 +13,7 @@ use libp2p::{
     },
     identify::{self},
     identity::{self, Keypair},
-    kad::{self, QueryResult},
+    kad::{self, store::RecordStore, QueryResult},
     mdns::{self},
     noise,
     ping::{self},
@@ -398,6 +398,11 @@ pub enum P2PCommand {
         key: Vec<u8>,
         response: DhtGetResponse,
     },
+    /// Retrieve a value from the Kademlia DHT with remote-only resolution
+    DhtGetRemote {
+        key: Vec<u8>,
+        response: DhtGetResponse,
+    },
     /// Remove a value from the Kademlia DHT
     DhtRemove {
         key: Vec<u8>,
@@ -503,6 +508,8 @@ pub struct P2PNode {
     pending_dht_puts: HashMap<kad::QueryId, DhtPutResponse>,
     /// Pending DHT get queries awaiting results
     pending_dht_gets: HashMap<kad::QueryId, DhtGetResponse>,
+    /// Pending remote-only DHT get queries awaiting results
+    pending_dht_remote_gets: HashMap<kad::QueryId, DhtGetResponse>,
     /// Metrics recorder
     #[allow(dead_code)]
     metrics: Option<()>, // TODO: Use proper metrics type
@@ -807,6 +814,19 @@ impl P2PHandle {
         rx.await.map_err(|_| "Command failed")?
     }
 
+    /// Retrieve a value from the Kademlia DHT, resolving only on a remote
+    /// hit (a `PeerRecord` with `peer == Some(_)`), mirroring `dht_get`.
+    pub async fn dht_get_remote(
+        &self,
+        key: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(P2PCommand::DhtGetRemote { key, response: tx })
+            .map_err(|_| "P2P node offline")?;
+        rx.await.map_err(|_| "Command failed")?
+    }
+
     /// Remove a value from the Kademlia DHT
     pub async fn dht_remove(
         &self,
@@ -862,10 +882,12 @@ impl P2PNode {
             std::num::NonZeroUsize::new(config.kad_replication_factor)
                 .expect("Replication factor must be > 0"),
         );
-        // Unfiltered: the kad behaviour stores inbound records itself and
-        // sends `Reset` (fails the put query) when the store rejects, instead
-        // of acking unconditionally (libp2p-kad 0.49 behaviour.rs:1911-1920).
-        kad_config.set_record_filtering(kad::StoreInserts::Unfiltered);
+        // FilterBoth: kad no longer stores inbound records itself; the app
+        // handler decides storage and receives
+        // `InboundRequest::PutRecord { record: Some(..) }`. The remote
+        // put-ack is unconditional (libp2p-kad 0.49 behaviour.rs:1922-1946),
+        // so durability is proven by the remote read-back added in step 3.
+        kad_config.set_record_filtering(kad::StoreInserts::FilterBoth);
         let mut kademlia = kad::Behaviour::with_config(local_peer_id, store, kad_config);
         kademlia.set_mode(Some(kad::Mode::Server));
 
@@ -1022,6 +1044,7 @@ impl P2PNode {
             pending_requests: HashMap::new(),
             pending_dht_puts: HashMap::new(),
             pending_dht_gets: HashMap::new(),
+            pending_dht_remote_gets: HashMap::new(),
             metrics,
             config,
             cell_reception,
@@ -1343,24 +1366,26 @@ impl P2PNode {
             }
             kad::Event::InboundRequest { request } => {
                 debug!("Kademlia inbound request: {:?}", request);
-                // The store is configured with `StoreInserts::Unfiltered`, so
-                // the kad behaviour stores inbound records itself (and sends
-                // `Reset` on rejection) — this event fires only after a
-                // successful store with `record: None`. Enforce the per-peer
-                // rate limit here: over-budget peers are throttled (logged).
                 if let kad::InboundRequest::PutRecord {
                     source,
-                    record: None,
+                    record: Some(record),
                     ..
                 } = request
                 {
                     if !self.inbound_put_limiter.allow(&source) {
-                        warn!(
-                            "Inbound PutRecord rate limit exceeded for {}; throttling",
-                            source
-                        );
+                        warn!("Inbound PutRecord rate limit exceeded {source}; dropping record");
+                        return Ok(());
+                    }
+                    match self.swarm.behaviour_mut().kademlia.store_mut().put(record) {
+                        Ok(()) => {
+                            debug!("Stored inbound record {source}");
+                        }
+                        Err(e) => {
+                            warn!("Rejected inbound record {source}: {e}");
+                        }
                     }
                 }
+                // AddProvider stays unhandled (documented gap, issue J).
             }
             kad::Event::OutboundQueryProgressed {
                 id,
@@ -1386,6 +1411,42 @@ impl P2PNode {
                 result: QueryResult::GetRecord(result),
                 ..
             } => {
+                // Handle remote-only DHT get queries first: a local store
+                // hit (`peer == None`) must NOT resolve the remote query —
+                // the query continues, so the entry is removed only on a
+                // remote hit, exhaustion, or error.
+                if self.pending_dht_remote_gets.contains_key(&id) {
+                    match &result {
+                        Ok(kad::GetRecordOk::FoundRecord(peer_record))
+                            if peer_record.peer.is_some() =>
+                        {
+                            let value = peer_record.record.value.clone();
+                            if let Some(response_tx) = self.pending_dht_remote_gets.remove(&id) {
+                                let _ = response_tx.send(Ok(Some(value)));
+                            }
+                        }
+                        Ok(kad::GetRecordOk::FoundRecord(_)) => {
+                            // Local store hit: leave the entry in place; the
+                            // query continues.
+                        }
+                        Ok(kad::GetRecordOk::FinishedWithNoAdditionalRecord { .. }) => {
+                            if let Some(response_tx) = self.pending_dht_remote_gets.remove(&id) {
+                                let _ = response_tx.send(Ok(None));
+                            }
+                        }
+                        Err(kad::GetRecordError::NotFound { .. }) => {
+                            if let Some(response_tx) = self.pending_dht_remote_gets.remove(&id) {
+                                let _ = response_tx.send(Ok(None));
+                            }
+                        }
+                        Err(e) => {
+                            warn!("DHT get failed: {:?}", e);
+                            if let Some(response_tx) = self.pending_dht_remote_gets.remove(&id) {
+                                let _ = response_tx.send(Err(format!("DHT get failed: {:?}", e).into()));
+                            }
+                        }
+                    }
+                }
                 // Handle DHT get query result
                 if let Some(response_tx) = self.pending_dht_gets.remove(&id) {
                     match result {
@@ -2033,6 +2094,11 @@ impl P2PNode {
                 // when the DHT query completes
                 self.dht_get_internal(key, response).await;
             }
+            P2PCommand::DhtGetRemote { key, response } => {
+                // Pass the response channel to the internal method; it fires
+                // when the DHT query completes
+                self.dht_get_remote_internal(key, response).await;
+            }
             P2PCommand::DhtRemove { key, response } => {
                 let result = self.dht_remove_internal(key).await;
                 let _ = response.send(result);
@@ -2337,6 +2403,31 @@ impl P2PNode {
                 let _ = response_tx.send(Err(format!("DHT put failed: {}", e).into()));
             }
         }
+    }
+
+    /// Internal DHT remote get method
+    ///
+    /// Mirrors `dht_get_internal` but records the channel in the remote-only
+    /// pending map so a local store hit (`peer == None`) leaves the query
+    /// pending instead of resolving it.
+    async fn dht_get_remote_internal(
+        &mut self,
+        key: Vec<u8>,
+        response_tx: DhtGetResponse,
+    ) {
+        let record_key = kad::RecordKey::new(&key);
+
+
+        let query_id = self
+            .swarm
+            .behaviour_mut()
+            .kademlia
+            .get_record(record_key);
+
+
+        // Store the response channel in the remote-only map; it resolves on
+        // a remote hit (see the GetRecord arm of `handle_kademlia_event`).
+        self.pending_dht_remote_gets.insert(query_id, response_tx);
     }
 
     /// Internal DHT get method

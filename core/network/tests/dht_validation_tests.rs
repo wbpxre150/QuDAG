@@ -3,6 +3,8 @@
 //! Each test exercises the store directly (insert a record, then assert the
 //! rejection or retention of the record).
 
+use std::time::{Duration, Instant};
+
 use qudag_crypto::ml_dsa::MlDsaKeyPair;
 use qudag_crypto::ml_kem::MlKem768;
 use qudag_network::dark_resolver::{
@@ -12,6 +14,7 @@ use qudag_network::dht_validation::{
     DARK_DOMAIN_RECORD_PREFIX, PEER_ID_INDEX_RECORD_PREFIX, TOMBSTONE_RECORD_PREFIX,
     ValidatingRecordStore, ValidationConfig,
 };
+use qudag_network::p2p::{NetworkConfig, P2PHandle, P2PNode};
 use qudag_network::types::{NetworkAddress, PeerId};
 use libp2p::kad::{Record, RecordKey};
 use libp2p::kad::store::RecordStore;
@@ -335,4 +338,179 @@ fn test_unknown_record_types_do_not_exhaust_store() {
         !limiter.allow(&flood_peer),
         "peer over budget must be throttled"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: per-peer inbound put limiter — flood bounded before storage
+// ---------------------------------------------------------------------------
+
+fn node_config() -> NetworkConfig {
+    NetworkConfig {
+        listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+        enable_mdns: false,
+        ..Default::default()
+    }
+}
+
+/// Wait (bounded) until `handle` reports a connection to `peer_id`.
+async fn wait_for_connection(
+    handle: &P2PHandle,
+    peer_id: libp2p::PeerId,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if handle.connected_peers().await.contains(&peer_id) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Wait (bounded) until the node's listeners are known.
+async fn wait_for_listeners(handle: &P2PHandle, timeout: Duration) -> Vec<libp2p::core::multiaddr::Multiaddr> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let listeners = handle.listeners().await;
+        if !listeners.is_empty() {
+            return listeners;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node did not report any listeners within {:?}",
+            timeout
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// A flooding peer cannot block an honest peer's valid record: the per-peer
+/// limiter denies the over-budget flood records before storage, while
+/// within-budget records and honest peers' records store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_inbound_put_limiter_blocks_storage() {
+    // Node A: the observer of the flood (2 puts/min/peer)
+    let (mut node_a, handle_a) = P2PNode::new(NetworkConfig {
+        max_inbound_puts_per_minute: 2,
+        ..node_config()
+    })
+    .await
+    .unwrap();
+    node_a.start().await.unwrap();
+    let a_run = tokio::spawn(async move {
+        let _ = node_a.run().await;
+    });
+
+    let a_peer_id = handle_a.local_peer_id().await;
+    let a_listeners = wait_for_listeners(&handle_a, Duration::from_secs(10)).await;
+    let a_multiaddr = format!("{}/p2p/{}", a_listeners[0], a_peer_id)
+        .parse::<libp2p::core::multiaddr::Multiaddr>()
+        .unwrap();
+
+    // Flooder B: dials A, puts 4 valid .dark records
+    let (mut node_b, handle_b) = P2PNode::new(node_config()).await.unwrap();
+    node_b.start().await.unwrap();
+    let b_run = tokio::spawn(async move {
+        let _ = node_b.run().await;
+    });
+    handle_b.dial(a_multiaddr.clone()).await.unwrap();
+    assert!(
+        wait_for_connection(&handle_b, a_peer_id, Duration::from_secs(10)).await,
+        "node B never connected to node A"
+    );
+    handle_b.add_address(a_peer_id, a_multiaddr.clone()).await.unwrap();
+
+    let owner_flood = PeerId::random();
+    let mut flood_keys = Vec::new();
+    for i in 1..=4u8 {
+        let domain = format!("flood-r{i}.dark");
+        let (_kp, record) = gen_keypair_and_record(owner_flood, &domain);
+        let key = domain_key_bytes(&domain).to_vec();
+        let value = dark_value(&record);
+        // FilterBoth: put acks unconditionally, so the await resolves Ok
+        handle_b.dht_put(key.clone(), value).await.unwrap();
+        flood_keys.push(key);
+    }
+
+    // Honest peer C: dials A, puts one valid record
+    let (mut node_c, handle_c) = P2PNode::new(node_config()).await.unwrap();
+    node_c.start().await.unwrap();
+    let c_run = tokio::spawn(async move {
+        let _ = node_c.run().await;
+    });
+    handle_c.dial(a_multiaddr.clone()).await.unwrap();
+    assert!(
+        wait_for_connection(&handle_c, a_peer_id, Duration::from_secs(10)).await,
+        "node C never connected to node A"
+    );
+    handle_c.add_address(a_peer_id, a_multiaddr.clone()).await.unwrap();
+
+    let (_kp, record5) = gen_keypair_and_record(PeerId::random(), "honest.dark");
+    let key5 = domain_key_bytes("honest.dark").to_vec();
+    let value5 = dark_value(&record5);
+    handle_c.dht_put(key5.clone(), value5).await.unwrap();
+
+    // Abort B and C; wait for A to drop their connections
+    b_run.abort();
+    c_run.abort();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if handle_a.connected_peers().await.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node A never lost its connections to B and C"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Fresh observer D: dials A only
+    let (mut node_d, handle_d) = P2PNode::new(node_config()).await.unwrap();
+    node_d.start().await.unwrap();
+    let d_run = tokio::spawn(async move {
+        let _ = node_d.run().await;
+    });
+    handle_d.dial(a_multiaddr.clone()).await.unwrap();
+    assert!(
+        wait_for_connection(&handle_d, a_peer_id, Duration::from_secs(10)).await,
+        "node D never connected to node A"
+    );
+    handle_d.add_address(a_peer_id, a_multiaddr.clone()).await.unwrap();
+
+    // Honest record (R5): stored — the flood didn't block it
+    let r5 = tokio::time::timeout(
+        Duration::from_secs(10),
+        handle_d.dht_get(key5.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(r5.is_some(), "honest record R5 must be stored on A");
+
+    // Flood record R1 (within budget): stored
+    let r1 = tokio::time::timeout(
+        Duration::from_secs(10),
+        handle_d.dht_get(flood_keys[0].clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(r1.is_some(), "within-budget flood record R1 must be stored on A");
+
+    // Flood record R3 (over budget): NOT stored — limiter denied before storage
+    let r3 = tokio::time::timeout(
+        Duration::from_secs(10),
+        handle_d.dht_get(flood_keys[2].clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(r3.is_none(), "over-budget flood record R3 must NOT be stored on A");
+
+    a_run.abort();
+    d_run.abort();
 }

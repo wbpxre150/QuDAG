@@ -4,7 +4,7 @@ use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 // Import crypto primitives from the crypto module
@@ -365,8 +365,37 @@ pub trait DhtClient: Send + Sync {
     fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DarkResolverError>;
     /// Retrieve a value from the DHT
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DarkResolverError>;
+    /// Retrieve a value from the DHT resolving only on a remote hit
+    /// (libp2p-kad 0.49 `get_record` answers local-first; implementations
+    /// override to ignore `peer == None` local-store hits). Defaults to
+    /// delegating to `get`.
+    fn get_remote(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DarkResolverError> {
+        self.get(key)
+    }
     /// Remove a value from the DHT
     fn remove(&self, key: &[u8]) -> Result<(), DarkResolverError>;
+}
+
+/// Bounded remote read-back: poll `dht.get_remote` until the record is
+/// retrievable from the network (or the local store, which the remote-only
+/// `get_remote` ignores) or the 10 s deadline expires, returning the
+/// caller-supplied error string on deadline. Transient `None`/`Err` results
+/// are retried at 200 ms intervals.
+fn read_back_remote(
+    dht: &Arc<dyn DhtClient>,
+    key: &[u8],
+    error_message: &str,
+) -> Result<Vec<u8>, DarkResolverError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(Some(v)) = dht.get_remote(key) {
+            return Ok(v);
+        }
+        if Instant::now() >= deadline {
+            return Err(DarkResolverError::DhtError(error_message.to_string()));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 impl Default for DarkResolver {
@@ -522,15 +551,16 @@ impl DarkResolver {
             dht.put(&index_key, &index_value)?;
 
             // Read-after-write: both records must be retrievable through the
-            // DHT before we report success — a put that never propagated must
-            // not print as registered.
-            let read_back_domain = dht.get(&key)?;
-            let Some(read_back_domain) = read_back_domain else {
-                return Err(DarkResolverError::DhtError(format!(
+            // DHT (remotely) before we report success — a put that never
+            // propagated must not print as registered.
+            let read_back_domain = read_back_remote(
+                dht,
+                &key,
+                &format!(
                     "domain record not retrievable after publish: {}",
                     dark_address.domain
-                )));
-            };
+                ),
+            )?;
             // The read-back must be the record we just published: decode it,
             // check the domain binding and the signature.
             let payload = match read_back_domain.first() {
@@ -549,13 +579,14 @@ impl DarkResolver {
                 DarkResolverError::DhtError(format!("read-back record signature: {e}"))
             })?;
 
-            let read_back_index = dht.get(&index_key)?;
-            if read_back_index.is_none() {
-                return Err(DarkResolverError::DhtError(format!(
+            read_back_remote(
+                dht,
+                &index_key,
+                &format!(
                     "peer-index record not retrievable after publish for owner {:?}",
                     owner_id
-                )));
-            }
+                ),
+            )?;
         }
 
         Ok(dark_address)

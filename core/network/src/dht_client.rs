@@ -5,6 +5,7 @@
 //! tokio runtime to completion inside `block_in_place`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tracing::{debug, warn};
 
@@ -68,6 +69,31 @@ impl DhtClient for P2PDhtAdapter {
                     debug!("DHT get failed: {}", e);
                     DarkResolverError::DhtError(format!("DHT get failed: {}", e))
                 })
+            })
+        })
+    }
+
+    fn get_remote(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DarkResolverError> {
+        require_multi_thread_runtime()?;
+        let handle = self.p2p_handle.clone();
+        let key = key.to_vec();
+
+        tokio::task::block_in_place(move || {
+            tokio::runtime::Handle::current().block_on(async move {
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    handle.dht_get_remote(key),
+                )
+                .await
+                {
+                    Ok(res) => res.map_err(|e| {
+                        warn!("remote DHT get failed: {}", e);
+                        DarkResolverError::DhtError(format!("DHT get failed: {}", e))
+                    }),
+                    Err(_) => Err(DarkResolverError::DhtError(
+                        "remote DHT read-back timed out".to_string(),
+                    )),
+                }
             })
         })
     }

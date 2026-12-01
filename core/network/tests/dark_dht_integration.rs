@@ -141,8 +141,11 @@ async fn test_dark_domain_resolves_across_nodes() {
 // Stage 12: completion-carrying DHT put/get and confirmed CLI attach publish
 // ---------------------------------------------------------------------------
 
-/// With no reachable peers the put query must complete with an `Err`
-/// (quorum failure), not hang and not silently succeed.
+/// With a valid `.dark` record and no reachable peers, the put query must
+/// complete with an `Err` (quorum/replication failure), not hang and not
+/// silently succeed — while the record is still present in the local store
+/// (local validation passes). Ground: the failure is the quorum, not a local
+/// type rejection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_dark_domain_put_requires_quorum() {
     let (mut node, handle) = P2PNode::new(test_config()).await.unwrap();
@@ -151,9 +154,31 @@ async fn test_dark_domain_put_requires_quorum() {
         let _ = node.run().await;
     });
 
+    // Fresh ML-DSA + ML-KEM keypairs; same construction as
+    // test_dark_domain_key_derivation_parity (domain record + 0x01 prefix).
+    let domain = "quorum-check.dark";
+    let owner_id = PeerId::random();
+    let mut rng = rand::thread_rng();
+    let signing_keypair = qudag_crypto::ml_dsa::MlDsaKeyPair::generate(&mut rng).unwrap();
+    let (kem_public, _kem_secret) = qudag_crypto::ml_kem::MlKem768::keygen().unwrap();
+    let record = qudag_network::dark_resolver::DarkDomainRecord::new(
+        &signing_keypair,
+        kem_public.as_bytes().to_vec(),
+        vec![NetworkAddress::new([127, 0, 0, 1], 8080)],
+        None,
+        3600,
+        owner_id,
+        vec![],
+        domain.to_string(),
+    )
+    .unwrap();
+    let key = DarkResolver::domain_to_dht_key(domain);
+    let mut value = vec![qudag_network::dht_validation::DARK_DOMAIN_RECORD_PREFIX];
+    value.extend_from_slice(&bincode::serialize(&record).unwrap());
+
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        handle.dht_put(vec![0xab, 0xcd, 0xef], vec![1, 2, 3]),
+        handle.dht_put(key.clone(), value),
     )
     .await;
 
@@ -164,6 +189,14 @@ async fn test_dark_domain_put_requires_quorum() {
         }
         Err(_) => panic!("dht_put did not complete within 10s with no reachable peers"),
     }
+
+    // The record must be present in the local store: the put failure was a
+    // quorum/replication failure, not a local type rejection.
+    let local = handle.dht_get(key).await.unwrap();
+    assert!(
+        local.is_some(),
+        "valid record must be present in the local store after the put"
+    );
 
     run.abort();
 }
@@ -365,32 +398,55 @@ fn test_dark_domain_key_derivation_parity() {
 // Stage 13: P1-3 fail-real publish — register reports failure when replicas reject
 // -------------------------------------------------------------------------------
 
-/// A DhtClient whose reads always miss: the put succeeds locally but the
-/// record never becomes retrievable through the DHT — exactly the shape of a
-/// replica rejection (the record was never stored/read back).
-struct ReplicaRejectingDhtClient;
+/// Two real nodes: A publishes, B (capped at 64 bytes for records) rejects
+/// the record with RecordTooLarge, so the record never becomes retrievable
+/// remotely and register must report failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_register_reports_failure_when_replica_rejects() {
+    // Spawn node B (the rejecting replica) and wait until it is listening
+    let (mut node_b, handle_b) = P2PNode::new(NetworkConfig {
+        max_dht_record_size: 64,
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    node_b.start().await.unwrap();
+    let b_run = tokio::spawn(async move {
+        let _ = node_b.run().await;
+    });
 
-impl qudag_network::dark_resolver::DhtClient for ReplicaRejectingDhtClient {
-    fn put(&self, _key: &[u8], _value: &[u8]) -> Result<(), DarkResolverError> {
-        Ok(())
-    }
-    fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, DarkResolverError> {
-        Ok(None)
-    }
-    fn remove(&self, _key: &[u8]) -> Result<(), DarkResolverError> {
-        Ok(())
-    }
-}
+    let b_peer_id = handle_b.local_peer_id().await;
+    let b_listeners = wait_for_listeners(&handle_b, Duration::from_secs(10)).await;
+    let b_multiaddr = format!("{}/p2p/{}", b_listeners[0], b_peer_id)
+        .parse::<libp2p::core::multiaddr::Multiaddr>()
+        .unwrap();
 
-#[test]
-fn test_register_reports_failure_when_replicas_reject() {
-    // A fresh resolver backed by the rejecting DHT client; the record passes
-    // local validation (a valid, signed, unexpired record) but is never
-    // retrievable after publish.
-    let resolver = DarkResolver::with_dht(Arc::new(ReplicaRejectingDhtClient));
+    // Spawn node A; A dials B
+    let (mut node_a, handle_a) = P2PNode::new(test_config()).await.unwrap();
+    node_a.start().await.unwrap();
+    let a_run = tokio::spawn(async move {
+        let _ = node_a.run().await;
+    });
+
+    handle_a.dial(b_multiaddr.clone()).await.unwrap();
+    assert!(
+        wait_for_connection(&handle_a, b_peer_id, Duration::from_secs(10)).await,
+        "node A never connected to node B"
+    );
+
+    // Make B visible to A's routing table so the DHT queries can target it
+    handle_a
+        .add_address(b_peer_id, b_multiaddr.clone())
+        .await
+        .unwrap();
+
+    // Register on A through the adapter
+    let resolver_a = DarkResolver::with_dht(Arc::new(P2PDhtAdapter::new(Arc::new(
+        handle_a.clone(),
+    ))));
     let owner_id = PeerId::random();
     let mut rng = rand::thread_rng();
-    let result = resolver.register_domain(
+    let result = resolver_a.register_domain(
         Some("rejected-publish"),
         vec![NetworkAddress::new([127, 0, 0, 1], 8080)],
         None,
@@ -399,8 +455,12 @@ fn test_register_reports_failure_when_replicas_reject() {
         vec![],
         &mut rng,
     );
+    let err = result.expect_err("register must report failure when the replica rejects the record");
     assert!(
-        result.is_err(),
-        "register must report failure when the record is not retrievable after publish"
+        err.to_string().contains("not retrievable"),
+        "expected a not-retrievable failure, got: {err}"
     );
+
+    a_run.abort();
+    b_run.abort();
 }
