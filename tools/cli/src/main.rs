@@ -707,9 +707,13 @@ enum AddressCommands {
         /// Domain name
         domain: String,
 
-        /// Peer multiaddr to back the record with the DHT (must carry /p2p/<PeerId>)
+        /// Peer multiaddr to back the record with the DHT. Repeatable: can be
+        /// given multiple times, once per peer to dial. Each multiaddr must
+        /// carry the P2P-swarm PeerId — the `Local peer ID:` identity printed
+        /// on the p2p port — NOT the relay-swarm identity printed by
+        /// `--relay-port`.
         #[arg(long, value_name = "<multiaddr>")]
-        peer: Option<String>,
+        peer: Vec<String>,
     },
 
     /// Resolve a dark address. Without --peer this is local-only (in-memory; not stored in the DHT).
@@ -717,9 +721,13 @@ enum AddressCommands {
         /// Domain name
         domain: String,
 
-        /// Peer multiaddr to back the record with the DHT (must carry /p2p/<PeerId>)
+        /// Peer multiaddr to back the record with the DHT. Repeatable: can be
+        /// given multiple times, once per peer to dial. Each multiaddr must
+        /// carry the P2P-swarm PeerId — the `Local peer ID:` identity printed
+        /// on the p2p port — NOT the relay-swarm identity printed by
+        /// `--relay-port`.
         #[arg(long, value_name = "<multiaddr>")]
-        peer: Option<String>,
+        peer: Vec<String>,
     },
 
     /// Generate a shadow address
@@ -1051,7 +1059,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Registering dark address: {}", domain);
 
                 // Attach mode: back the resolver with the DHT over a short-lived node
-                let (resolver, node_task) = match build_attached_resolver(peer.as_deref()).await {
+                let (resolver, node_task) = match build_attached_resolver(&peer).await {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("✗ Error setting up attached node: {}", e);
@@ -1094,7 +1102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             task.abort();
                         }
                         match read_record_back(
-                            peer.as_deref(),
+                            &peer,
                             &dark_address.domain,
                             std::time::Duration::from_secs(10),
                         )
@@ -1151,7 +1159,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Resolving dark address: {}", domain);
 
                 // Attach mode: back the resolver with the DHT over a short-lived node
-                let (resolver, node_task) = match build_attached_resolver(peer.as_deref()).await {
+                let (resolver, node_task) = match build_attached_resolver(&peer).await {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("✗ Error setting up attached node: {}", e);
@@ -1919,24 +1927,31 @@ fn peer_id_from_multiaddr(
     })
 }
 
-/// Build a short-lived P2P node (fresh ephemeral identity, mDNS off), dial the
-/// given peer explicitly, wait (bounded) for the connection to come up, and
-/// return the DHT-backed resolver plus the background node task.
+/// Build a short-lived P2P node (fresh ephemeral identity, mDNS off), dial
+/// every given peer explicitly, wait (bounded) until all of them are
+/// connected, and return the DHT-backed resolver plus the background node
+/// task.
 ///
-/// Without `peer`, the resolver is local-only (in-memory, not stored in the DHT).
+/// Without peers, the resolver is local-only (in-memory, not stored in the DHT).
 async fn build_attached_resolver(
-    peer: Option<&str>,
+    peers: &[String],
 ) -> Result<(DarkResolver, Option<tokio::task::JoinHandle<()>>), Box<dyn std::error::Error>> {
-    let Some(peer) = peer else {
+    if peers.is_empty() {
         return Ok((DarkResolver::new(), None));
-    };
+    }
 
-    // --peer must carry /p2p/<PeerId>
-    let peer_addr: libp2p::core::multiaddr::Multiaddr = peer
-        .parse()
-        .map_err(|e| format!("Invalid --peer multiaddr '{}': {}", peer, e))?;
-    let expected_peer_id = peer_id_from_multiaddr(&peer_addr)
-        .ok_or_else(|| format!("--peer multiaddr '{}' is missing the /p2p/<PeerId> component", peer))?;
+    // Each --peer must carry /p2p/<PeerId>
+    let peer_addrs: Vec<(libp2p::core::multiaddr::Multiaddr, libp2p::PeerId)> = peers
+        .iter()
+        .map(|peer| {
+            let peer_addr: libp2p::core::multiaddr::Multiaddr = peer
+                .parse()
+                .map_err(|e| format!("Invalid --peer multiaddr '{}': {}", peer, e))?;
+            let expected_peer_id = peer_id_from_multiaddr(&peer_addr)
+                .ok_or_else(|| format!("--peer multiaddr '{}' is missing the /p2p/<PeerId> component", peer))?;
+            Ok((peer_addr, expected_peer_id))
+        })
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
 
     let p2p_config = qudag_network::p2p::NetworkConfig {
         listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
@@ -1953,33 +1968,46 @@ async fn build_attached_resolver(
         }
     });
 
-    // Explicitly dial the peer and wait (bounded) for the connection to come up
-    handle
-        .dial(peer_addr.clone())
-        .await
-        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    // Explicitly dial every given peer
+    for (peer_addr, _) in &peer_addrs {
+        handle
+            .dial(peer_addr.clone())
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    }
 
+    // Wait (bounded) until every peer is connected
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        if handle.connected_peers().await.contains(&expected_peer_id) {
+        let connected = handle.connected_peers().await;
+        let pending: Vec<String> = peer_addrs
+            .iter()
+            .zip(peers)
+            .filter(|((_, expected_peer_id), _)| !connected.contains(expected_peer_id))
+            .map(|(_, peer)| peer.clone())
+            .collect();
+        if pending.is_empty() {
             break;
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!(
-                "Timed out waiting for connection to {}",
-                expected_peer_id
+                "Timed out waiting for connection{} to {}",
+                if pending.len() == 1 { "" } else { "s" },
+                pending.join(", ")
             )
             .into());
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    // Make the peer visible to the routing table so the DHT queries can
-    // target it (best-effort; the identify exchange may lag the connection)
-    handle
-        .add_address(expected_peer_id, peer_addr)
-        .await
-        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    // Make the peers visible to the routing table so the DHT queries can
+    // target them (best-effort; the identify exchange may lag the connection)
+    for (peer_addr, expected_peer_id) in &peer_addrs {
+        handle
+            .add_address(*expected_peer_id, peer_addr.clone())
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    }
 
     let resolver = DarkResolver::with_dht(Arc::new(P2PDhtAdapter::new(Arc::new(handle))));
     Ok((resolver, Some(node_task)))
@@ -1992,16 +2020,16 @@ async fn build_attached_resolver(
 /// record lives in the network, not just in the publishing node's in-memory
 /// store). Returns `Err` otherwise.
 async fn read_record_back(
-    peer: Option<&str>,
+    peers: &[String],
     domain: &str,
     timeout: std::time::Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(peer) = peer else {
+    if peers.is_empty() {
         // Local-only mode (no --peer): the local resolver already holds the
         // record, so the read-back is satisfied without a DHT round-trip.
         return Ok(());
-    };
-    let (read_back_resolver, read_back_task) = build_attached_resolver(Some(peer)).await?;
+    }
+    let (read_back_resolver, read_back_task) = build_attached_resolver(peers).await?;
     let deadline = std::time::Instant::now() + timeout;
     let mut found = false;
     loop {
