@@ -195,7 +195,12 @@ pub struct NetworkConfig {
     pub max_dht_record_size: usize,
     /// Quorum applied to DHT puts on the publish path. Defaults to
     /// [`kad::Quorum::Majority`]; at publish time it is translated into a
-    /// majority of *reachable* peers, floored at 2 (see `effective_put_quorum`).
+    /// majority of *reachable* peers, floored at 2 (see `effective_put_quorum`),
+    /// so the default quorum must not be satisfied by a single peer. The
+    /// quorum counts put *acks*, not stores: under `StoreInserts::FilterBoth`
+    /// the remote ack is unconditional, so a satisfied quorum only means that
+    /// many peers accepted the put message — durability still rests on the
+    /// remote read-back.
     pub dht_put_quorum: kad::Quorum,
     /// Bootstrap server URLs (e.g. http://127.0.0.1:8080)
     ///
@@ -2471,8 +2476,17 @@ impl P2PNode {
         let record = kad::Record::new(key, value);
 
 
-        // Publish must not be satisfied by a single replica: translate the
+        // Publish must not be satisfied by a single peer: translate the
         // configured quorum into one the reachable peer set can satisfy.
+        // This counts put acks, not stores — under FilterBoth the remote
+        // ack is unconditional, so a satisfied quorum only means that many
+        // peers accepted the put message; durability still rests on the
+        // remote read-back.
+        //
+        // Note the coupling: the quorum derives from the CONNECTED-peer
+        // count, but kad's put query walks the routing table (kbuckets), so
+        // a connected-but-unroutable peer inflates the quorum. (Today the
+        // CLI adds every `--peer` to the routing table, so the sets coincide.)
         let quorum = effective_put_quorum(
             self.config.dht_put_quorum,
             self.config.kad_replication_factor,
@@ -2604,6 +2618,14 @@ impl P2PNode {
         self.cipher
             .decrypt(nonce, encrypted)
             .map_err(|e| format!("Decryption error: {}", e).into())
+    }
+}
+
+impl Drop for P2PNode {
+    fn drop(&mut self) {
+        if let Some(handle) = self.relay_sweep_handle.take() {
+            handle.abort();
+        }
     }
 }
 

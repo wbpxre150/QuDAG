@@ -165,8 +165,9 @@ impl RelayHandler {
     /// Sweep circuits that have been idle beyond `max_idle` or older than
     /// `max_circuit_duration` (even if active), plus any reverse-map entries
     /// pointing at them, and prune CREATE windows for peers with no recent
-    /// activity. Bounded work: called from the CREATE path so no background
-    /// task is needed.
+    /// activity. The CREATE-path call is the cheap, opportunistic one; a
+    /// periodic background sweep (`start_sweep_task`) also runs, keeping the
+    /// table bounded even on a quiet node with no CREATE traffic.
     pub async fn sweep_idle_circuits(&self) {
         let max_idle = self.limits.max_idle;
         let max_circuit_duration = self.limits.max_circuit_duration;
