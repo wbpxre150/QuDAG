@@ -7,17 +7,17 @@
 [advisories]
 ignore = [
   "RUSTSEC-2025-0141", # bincode: versioned postcard envelope migration
-  "RUSTSEC-2026-0161", # pqcrypto-mlkem: RustCrypto ml-kem migration
-  "RUSTSEC-2026-0162", # pqcrypto-traits: goes with the pqcrypto migration
-  "RUSTSEC-2026-0163", # pqcrypto-internals: goes with the pqcrypto migration
-  "RUSTSEC-2026-0166", # pqcrypto-mldsa: RustCrypto ml-dsa migration
-  "RUSTSEC-2026-0168", # pqcrypto-hqc: no maintained HQC crate yet
+  "RUSTSEC-2026-0161", # pqcrypto-mlkem: RustCrypto ml-kem migration; see docs/p2p-consolidation-v2.md, "pqcrypto → RustCrypto ml-dsa / ml-kem migration"
+  "RUSTSEC-2026-0162", # pqcrypto-traits: goes with the pqcrypto migration; see docs/p2p-consolidation-v2.md, "pqcrypto → RustCrypto ml-dsa / ml-kem migration"
+  "RUSTSEC-2026-0163", # pqcrypto-internals: goes with the pqcrypto migration; see docs/p2p-consolidation-v2.md, "pqcrypto → RustCrypto ml-dsa / ml-kem migration"
+  "RUSTSEC-2026-0166", # pqcrypto-mldsa: RustCrypto ml-dsa migration; see docs/p2p-consolidation-v2.md, "pqcrypto → RustCrypto ml-dsa / ml-kem migration"
+  "RUSTSEC-2026-0168", # pqcrypto-hqc: no maintained HQC crate yet; see docs/p2p-consolidation-v2.md, "pqcrypto → RustCrypto ml-dsa / ml-kem migration"
   "RUSTSEC-2025-0057", # fxhash, via sled 0.34 in qudag-vault-core: vault store migration off sled
   "RUSTSEC-2024-0384", # instant, via sled 0.34 (parking_lot 0.11): same sled migration
   "RUSTSEC-2024-0436", # paste, proc-macro via libp2p if-watch/netlink: upstream
   "RUSTSEC-2022-0054", # wee_alloc, optional `wee_alloc` feature of qudag-wasm: drop the feature in the next breaking release
   "RUSTSEC-2026-0543", # chrono 0.4.45; pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); locked under qudag-mcp and qudag-vault-core; unmaintained, upstream fix needs a dependency bump out of scope (parent-approved ignore); migration tracked
   "RUSTSEC-2026-0544", # libz-sys 1.1.31; pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); fixed >=1.1.33 but the `rocksdb`-feature build fails compiling librocksdb-sys 0.16.0+8.10.0's RocksDB C++ tree on GCC 16 (rocksdb/db/blob/blob_file_meta.h:28:7: error: 'uint64_t' not declared); lockfile bump reverted, measured blocker in docs/p2p-consolidation-v2.md
-  "RUSTSEC-2026-0586", # pqcrypto-mldsa 0.1.2; pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); no fix released (pinned pending the RustCrypto ml-dsa migration); residual risk accepted
-  "RUSTSEC-2026-0585", # pqcrypto-mlkem 0.1.1; pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); no fix released (pinned pending the RustCrypto ml-kem migration); residual risk accepted
+  "RUSTSEC-2026-0586", # pqcrypto-mldsa 0.1.2; pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); no fix released (pinned pending the RustCrypto ml-dsa migration); residual risk accepted; see docs/p2p-consolidation-v2.md, "pqcrypto → RustCrypto ml-dsa / ml-kem migration"
+  "RUSTSEC-2026-0585", # pqcrypto-mlkem 0.1.1; pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); no fix released (pinned pending the RustCrypto ml-kem migration); residual risk accepted; see docs/p2p-consolidation-v2.md, "pqcrypto → RustCrypto ml-dsa / ml-kem migration"
 ]

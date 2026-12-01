@@ -35,10 +35,10 @@ ignore = [
   # (FIPS 204), with known-answer tests against the current keys and
   # signatures; HQC has no maintained Rust implementation yet, so it stays
   # behind its feature until one exists or it is dropped.
-  { id = "RUSTSEC-2026-0161", reason = "pqcrypto-mlkem unmaintained; migration to RustCrypto ml-kem is tracked" },
-  { id = "RUSTSEC-2026-0162", reason = "pqcrypto-traits unmaintained; removed with the pqcrypto migration" },
-  { id = "RUSTSEC-2026-0166", reason = "pqcrypto-mldsa unmaintained; migration to RustCrypto ml-dsa is tracked" },
-  { id = "RUSTSEC-2026-0168", reason = "pqcrypto-hqc unmaintained; no maintained HQC crate yet" },
+  { id = "RUSTSEC-2026-0161", reason = "pqcrypto-mlkem unmaintained; migration to RustCrypto ml-kem is tracked; see docs/p2p-consolidation-v2.md, \"pqcrypto → RustCrypto ml-dsa / ml-kem migration\"" },
+  { id = "RUSTSEC-2026-0162", reason = "pqcrypto-traits unmaintained; removed with the pqcrypto migration; see docs/p2p-consolidation-v2.md, \"pqcrypto → RustCrypto ml-dsa / ml-kem migration\"" },
+  { id = "RUSTSEC-2026-0166", reason = "pqcrypto-mldsa unmaintained; migration to RustCrypto ml-dsa is tracked; see docs/p2p-consolidation-v2.md, \"pqcrypto → RustCrypto ml-dsa / ml-kem migration\"" },
+  { id = "RUSTSEC-2026-0168", reason = "pqcrypto-hqc unmaintained; no maintained HQC crate yet; see docs/p2p-consolidation-v2.md, \"pqcrypto → RustCrypto ml-dsa / ml-kem migration\"" },
   # chrono 0.4.45: unmaintained, no fixed upgrade available. Locked under
   # qudag-mcp and qudag-vault-core; the upstream fix needs a dependency bump
   # out of scope here (parent-approved ignore), migration tracked.
@@ -50,10 +50,10 @@ ignore = [
   { id = "RUSTSEC-2026-0544", reason = "pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); libz-sys locked at 1.1.31; fixed >=1.1.33 but `cargo build -p qudag-protocol --features rocksdb` fails compiling librocksdb-sys 0.16.0+8.10.0's RocksDB C++ tree on GCC 16 (rocksdb/db/blob/blob_file_meta.h:28:7: error: 'uint64_t' not declared); lockfile bump reverted; measured blocker in docs/p2p-consolidation-v2.md" },
   # RUSTSEC-2026-0586: pqcrypto-mldsa 0.1.2. No fix released; pinned pending
   # the RustCrypto ml-dsa migration.
-  { id = "RUSTSEC-2026-0586", reason = "pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); pqcrypto-mldsa locked at 0.1.2; no fix released (pinned pending the RustCrypto ml-dsa migration); residual risk accepted" },
+  { id = "RUSTSEC-2026-0586", reason = "pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); pqcrypto-mldsa locked at 0.1.2; no fix released (pinned pending the RustCrypto ml-dsa migration); residual risk accepted; see docs/p2p-consolidation-v2.md, \"pqcrypto → RustCrypto ml-dsa / ml-kem migration\"" },
   # RUSTSEC-2026-0585: pqcrypto-mlkem 0.1.1. No fix released; pinned pending
   # the RustCrypto ml-kem migration.
-  { id = "RUSTSEC-2026-0585", reason = "pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); pqcrypto-mlkem locked at 0.1.1; no fix released (pinned pending the RustCrypto ml-kem migration); residual risk accepted" },
+  { id = "RUSTSEC-2026-0585", reason = "pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); pqcrypto-mlkem locked at 0.1.1; no fix released (pinned pending the RustCrypto ml-kem migration); residual risk accepted; see docs/p2p-consolidation-v2.md, \"pqcrypto → RustCrypto ml-dsa / ml-kem migration\"" },
 ]
 
 [licenses]

@@ -117,3 +117,35 @@ a privileged relay set.
   their content remains unvalidated — `ValidatingRecordStore::add_provider`
   is a passthrough (`validating_store.rs` ~:219-225). Content validation of
   provider records is a known limitation, not a bug to silently fix here.
+
+## pqcrypto → RustCrypto ml-dsa / ml-kem migration
+
+**Why.** `pqcrypto-mldsa 0.1.2` accepts non-conforming ML-DSA signatures
+(RUSTSEC-2026-0586) and `pqcrypto-mlkem 0.1.1` lacks the FIPS 203 input
+checks (RUSTSEC-2026-0585); neither crate has a fixed release. Upstream
+PQClean is archived, so the maintained path is the RustCrypto `ml-dsa`
+(FIPS 204) and `ml-kem` (FIPS 203) crates. The unmaintained advisories that
+track the same crates — RUSTSEC-2026-0161 (pqcrypto-mlkem),
+RUSTSEC-2026-0162 (pqcrypto-traits), RUSTSEC-2026-0163 (pqcrypto-internals),
+RUSTSEC-2026-0166 (pqcrypto-mldsa) — close with the same migration.
+
+**Target crates and the code that moves.** The ML-KEM and ML-DSA wrappers in
+`core/crypto` sit directly on the pqcrypto backends and move onto RustCrypto:
+`core/crypto/src/ml_kem/mod.rs` (`MlKem768`, wrapping `pqcrypto-mlkem`) and
+`core/crypto/src/ml_dsa/mod.rs` (`MlDsa`, `MlDsaKeyPair`, `MlDsaPublicKey`,
+wrapping `pqcrypto-mldsa`).
+
+**KAT requirement.** Keys and signatures produced by the current pqcrypto
+crates must still verify/decapsulate after the migration. Note that the
+existing "NIST KAT" tests are zero-filled size placeholders —
+`core/crypto/tests/nist_test_vectors.rs:106-127` ("Additional test vectors
+would be loaded from NIST KAT files") — so the migration must replace them
+with real NIST/RustCrypto known-answer vectors rather than reuse them.
+
+**HQC decision point.** `pqcrypto-hqc` has no maintained Rust implementation
+(RUSTSEC-2026-0168); HQC stays behind its feature until one exists or it is
+dropped.
+
+No dependency change is possible today (neither pqcrypto crate has a fixed
+release); the ignores in `.cargo/audit.toml` and `deny.toml` remain until the
+migration lands.
