@@ -21,6 +21,4 @@ ignore = [
   "RUSTSEC-2026-0544", # libz-sys 1.1.31; pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); fixed >=1.1.33 (lockfile update out of scope); residual risk accepted, tracked follow-up dependency upgrade
   "RUSTSEC-2026-0586", # pqcrypto-mldsa 0.1.2; pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); no fix released (pinned pending the RustCrypto ml-dsa migration); residual risk accepted
   "RUSTSEC-2026-0585", # pqcrypto-mlkem 0.1.1; pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); no fix released (pinned pending the RustCrypto ml-kem migration); residual risk accepted
-  "RUSTSEC-2026-0538", # quinn-udp 0.5.15; pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); fixed >=0.5.16/>=0.6.3 (lockfile update out of scope); residual risk accepted, tracked follow-up dependency upgrade
-  "RUSTSEC-2026-0592", # url 2.5.8; pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); fixed >=2.5.9 (lockfile update out of scope); residual risk accepted, tracked follow-up dependency upgrade
 ]

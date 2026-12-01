@@ -55,10 +55,6 @@ ignore = [
   # RUSTSEC-2026-0585: pqcrypto-mlkem 0.1.1. No fix released; pinned pending
   # the RustCrypto ml-kem migration.
   { id = "RUSTSEC-2026-0585", reason = "pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); pqcrypto-mlkem locked at 0.1.1; no fix released (pinned pending the RustCrypto ml-kem migration); residual risk accepted" },
-  # RUSTSEC-2026-0538: quinn-udp 0.5.15. Fixed >=0.5.16 or >=0.6.3.
-  { id = "RUSTSEC-2026-0538", reason = "pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); quinn-udp locked at 0.5.15; fixed >=0.5.16/>=0.6.3 (lockfile update out of scope); residual risk accepted, tracked follow-up dependency upgrade" },
-  # RUSTSEC-2026-0592: url 2.5.8. Fixed >=2.5.9.
-  { id = "RUSTSEC-2026-0592", reason = "pre-existing at 8b511a7 (Cargo.lock unchanged since 5f5e9fa); url locked at 2.5.8; fixed >=2.5.9 (lockfile update out of scope); residual risk accepted, tracked follow-up dependency upgrade" },
 ]
 
 [licenses]
