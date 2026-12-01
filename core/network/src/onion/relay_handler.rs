@@ -200,6 +200,22 @@ impl RelayHandler {
         debug!("Swept {} idle relay circuits", stale.len());
     }
 
+    /// Spawn the background task that periodically sweeps idle circuits so
+    /// the table stays bounded even on a quiet node with no CREATE traffic.
+    /// The tick is a quarter of `max_idle` (floored at 10 ms) so idle
+    /// circuits are reaped promptly without spinning. The caller owns the
+    /// returned handle and must abort the task at shutdown.
+    pub fn start_sweep_task(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let tick = (self.limits.max_idle / 4).max(Duration::from_millis(10));
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tick);
+            loop {
+                interval.tick().await;
+                self.sweep_idle_circuits().await;
+            }
+        })
+    }
+
     /// Enforce the CREATE admission bounds (rate, total, per-peer) for `peer_id`.
     async fn admit_create(&self, peer_id: LibP2PPeerId) -> Result<(), OnionError> {
         // Rolling one-minute window per peer.
@@ -250,6 +266,14 @@ impl RelayHandler {
     /// Number of circuits currently tracked.
     pub async fn circuit_count(&self) -> usize {
         self.circuits.read().await.len()
+    }
+
+    /// Last-activity timestamp for a tracked circuit.
+    ///
+    /// Test hook: exists for the periodic-sweep and EXTEND-receipt activity
+    /// tests in `relay_service_tests.rs`.
+    pub async fn circuit_last_activity(&self, circuit_id: u32) -> Option<Instant> {
+        self.circuits.read().await.get(&circuit_id).map(|c| c.last_activity)
     }
 
     /// Dispatch an inbound cell by command.
@@ -378,6 +402,10 @@ impl RelayHandler {
             }
         };
 
+        // Refresh activity at receipt so a circuit mid-EXTEND is not swept
+        // as idle during the up-to-5 s CREATED wait.
+        self.touch_last_activity(circuit_id).await;
+
         // Parse the next hop.
         let next_hop_peer = LibP2PPeerId::from_bytes(&extend_payload.next_hop)
             .map_err(|e| OnionError::RouteError(format!("Invalid next hop peer id: {e}")))?;
@@ -427,13 +455,28 @@ impl RelayHandler {
             .map_err(|e| OnionError::InvalidFormat(format!("Failed to decode CREATED: {e}")))?;
 
         // Keep the next segment's id and reverse map for the backward path.
-        {
+        let circuit_still_present = {
             let mut circuits = self.circuits.write().await;
-            if let Some(c) = circuits.get_mut(&circuit_id) {
-                c.next_hop = Some(next_hop_peer);
-                c.next_hop_circuit_id = Some(next_segment_circuit_id);
-                c.last_activity = Instant::now();
+            match circuits.get_mut(&circuit_id) {
+                Some(c) => {
+                    c.next_hop = Some(next_hop_peer);
+                    c.next_hop_circuit_id = Some(next_segment_circuit_id);
+                    c.last_activity = Instant::now();
+                    true
+                }
+                None => {
+                    // The circuit was swept while the CREATED was in
+                    // flight; skip the reverse-map insert rather than
+                    // leave a dangling entry.
+                    warn!(
+                        "EXTEND for swept circuit {} skipped reverse-map insert",
+                        circuit_id
+                    );
+                    false
+                }
             }
+        };
+        if circuit_still_present {
             let mut reverse = self.circuit_id_reverse_map.write().await;
             reverse.insert(next_segment_circuit_id, circuit_id);
         }

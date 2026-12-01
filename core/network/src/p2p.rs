@@ -540,6 +540,8 @@ pub struct P2PNode {
     circuit_builder: Arc<CircuitBuilder>,
     /// Relay handler (owns per-circuit hop state; CREATE/EXTEND/RELAY)
     relay_handler: Arc<RelayHandler>,
+    /// Background task periodically sweeping idle relay circuits.
+    relay_sweep_handle: Option<tokio::task::JoinHandle<()>>,
     /// Bounds concurrent relay-handler tasks so a cell flood cannot spawn
     /// unbounded work on the event loop.
     cell_task_permits: Arc<tokio::sync::Semaphore>,
@@ -1041,6 +1043,10 @@ impl P2PNode {
         ));
         let cell_task_permits = Arc::new(tokio::sync::Semaphore::new(64));
 
+        // Periodic relay circuit sweep: bounds the circuit table even on a
+        // quiet node with no CREATE traffic.
+        let relay_sweep_handle = Some(Arc::clone(&relay_handler).start_sweep_task());
+
         // Initialize message chunker (disabled for initial release)
         // let chunker_config = ChunkerConfig {
         //     max_chunk_size: 65536, // 64KB chunks
@@ -1071,6 +1077,7 @@ impl P2PNode {
             onion_router,
             circuit_builder,
             relay_handler,
+            relay_sweep_handle,
             cell_task_permits,
             pending_app_responses: HashMap::new(),
             app_response_forwarder_tx,
@@ -1199,6 +1206,11 @@ impl P2PNode {
                     }
                 }
             }
+        }
+        // Abort the periodic relay sweep task so it cannot outlive the run
+        // loop (including in tests that abort the run task).
+        if let Some(sweep) = self.relay_sweep_handle.take() {
+            sweep.abort();
         }
         Ok(())
     }

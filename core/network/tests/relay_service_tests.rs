@@ -8,12 +8,15 @@
 //!   relay PeerId is identical across restarts.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libp2p::core::multiaddr::{Multiaddr, Protocol};
 use libp2p::PeerId;
 use qudag_crypto::ml_kem::MlKem768;
-use qudag_network::onion::cells::{Cell, CellCommand, CreatePayload, HandshakeType};
+use qudag_network::onion::cells::{
+    Cell, CellCommand, CreatePayload, ExtendPayload, HandshakeType,
+};
 use qudag_network::onion::exit_node::ExitNode;
 use qudag_network::onion::relay_handler::{RelayHandler, RelayLimits};
 use qudag_network::onion::OnionError;
@@ -763,4 +766,75 @@ async fn test_relay_admission_atomic_under_concurrency() {
             .expect("circuit_count timed out"),
         "admitted CREATEs must equal the tracked circuit count"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sweep_runs_without_create_traffic() {
+    // The background sweep task (not the CREATE path) must reap idle
+    // circuits on a quiet node.
+    let limits = RelayLimits {
+        max_idle: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let ctx = start_relay_test_context(false, limits).await;
+
+    let sweep = Arc::new(ctx.handler.clone()).start_sweep_task();
+    assert!(send_create(&ctx.handler, 1, ctx.peer_b).await.is_ok());
+    assert!(send_create(&ctx.handler, 2, ctx.peer_b).await.is_ok());
+
+    // No direct sweep_idle_circuits() call: the periodic task must do it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), ctx.handler.circuit_count())
+            .await
+            .expect("circuit_count timed out"),
+        0
+    );
+    sweep.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_extend_refreshes_last_activity() {
+    // Long max_idle so the only activity refresh under test is the
+    // EXTEND-receipt touch.
+    let limits = RelayLimits {
+        max_idle: Duration::from_secs(10),
+        ..Default::default()
+    };
+    let ctx = start_relay_test_context(true, limits).await;
+    let peer_c = ctx.peer_c.expect("node C started");
+    let peer_b = ctx.peer_b;
+
+    assert!(send_create(&ctx.handler, 1, peer_b).await.is_ok());
+    let t0 = tokio::time::timeout(Duration::from_secs(10), ctx.handler.circuit_last_activity(1))
+        .await
+        .expect("circuit_last_activity timed out")
+        .expect("circuit 1 not tracked");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Drive an EXTEND at the handler from B toward C, mirroring the CREATE
+    // cell construction above. The receipt touch must move last_activity
+    // forward even though the EXTEND itself may time out waiting for a
+    // CREATED (that outcome is expected and irrelevant here).
+    let (public_key, _secret_key) = MlKem768::keygen().unwrap();
+    let extend_payload = ExtendPayload {
+        next_hop: peer_c.to_bytes(),
+        next_hop_addr: String::new(),
+        mlkem_public_key: public_key.as_bytes().to_vec(),
+        handshake_type: HandshakeType::MlKem768,
+        ephemeral_peer_id: None,
+    };
+    let extend_cell = Cell::from_payload(1, CellCommand::Extend, &extend_payload).unwrap();
+    let handler = ctx.handler.clone();
+    let extend_task = tokio::spawn(async move {
+        let _ = handler.handle_cell(extend_cell, peer_b).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let t1 = tokio::time::timeout(Duration::from_secs(10), ctx.handler.circuit_last_activity(1))
+        .await
+        .expect("circuit_last_activity timed out")
+        .expect("circuit 1 not tracked");
+    assert!(t1 > t0, "EXTEND receipt did not refresh last_activity");
+    extend_task.abort();
 }
