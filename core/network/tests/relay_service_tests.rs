@@ -716,13 +716,20 @@ async fn test_relay_admission_atomic_under_concurrency() {
     // test fail — several of the 8 in-flight CREATEs from one peer would
     // then be admitted past the per-peer cap of 4.
     //
-    // Skip loudly (instead of passing vacuously) when the CREATEs cannot
+    // Skip LOUDLY (instead of passing vacuously) when the CREATEs cannot
     // actually overlap: with fewer than 2 OS threads the early gate in
     // `admit_create` sees every prior insert before the next CREATE starts,
-    // so the late re-check is never exercised.
+    // so the late re-check is never exercised. A plain `return` here would
+    // report as a pass — exactly the vacuous skip this guard exists to
+    // prevent — so the default is to fail loudly; setting
+    // QUDAG_RELAY_ADMISSION_ALLOW_SERIAL opts into a deliberate, visible
+    // serial skip instead.
     if std::thread::available_parallelism().map_or(0, |n| n.get()) < 2 {
-        eprintln!("skipping test_relay_admission_atomic_under_concurrency: < 2 CPUs available, CREATEs cannot overlap");
-        return;
+        if std::env::var("QUDAG_RELAY_ADMISSION_ALLOW_SERIAL").is_ok() {
+            eprintln!("skipping test_relay_admission_atomic_under_concurrency: QUDAG_RELAY_ADMISSION_ALLOW_SERIAL is set and < 2 CPUs are available, so the CREATEs cannot overlap");
+            return;
+        }
+        panic!("insufficient parallelism for admission-overlap test; set QUDAG_RELAY_ADMISSION_ALLOW_SERIAL=1 to run serially");
     }
 
     let limits = RelayLimits {
