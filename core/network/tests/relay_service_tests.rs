@@ -298,6 +298,58 @@ advertise_host: std::net::Ipv4Addr::LOCALHOST,
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_relay_keypair_survives_torn_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_temp_dir();
+
+    // Simulate a crashed previous generation's torn write: garbage left in a
+    // tmp sibling whose pid is not the current process's (the current pid
+    // cannot be 4294967295). RelayService::new must not trip over it.
+    std::fs::write(
+        dir.join(".relay_keypair.bin.tmp.4294967295"),
+        b"torn garbage",
+    )
+    .unwrap();
+
+    let config = RelaySwarmConfig {
+        data_dir: dir.clone(),
+        relay_port: 0,
+        advertise_host: std::net::Ipv4Addr::LOCALHOST,
+    };
+
+    let service = RelayService::new(config.clone()).unwrap();
+    let keypair_file = service.keypair_path();
+
+    let mode = std::fs::metadata(&keypair_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "relay_keypair.bin has mode {:o}, expected 600",
+        mode
+    );
+
+    // Overwrite the final file with garbage → a fresh construction on the
+    // same dir must fail with the stable corrupt-key error prefix.
+    drop(service);
+    std::fs::write(&keypair_file, b"not a keypair").unwrap();
+    let err = match RelayService::new(config) {
+        Ok(_) => panic!("expected corrupt keypair error, got Ok"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("corrupt relay keypair at "),
+        "expected corrupt relay keypair error, got: {}",
+        err
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // Stage 2: relay circuit bounds (issue C, E, F)
 // ---------------------------------------------------------------------------

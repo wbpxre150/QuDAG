@@ -885,7 +885,10 @@ impl DarkResolver {
             );
             dht.put(&key, &value)?;
 
-            // Free the PeerId for future registrations
+            // The per-PeerId index record here is removed only locally;
+            // kad `remove_record` does not propagate, so it persists on remote
+            // replicas until its TTL expires (same limitation as the doc at
+            // remove_domain's doc comment).
             let peer_key = Self::peer_id_to_dht_key(&record.owner_id);
             dht.remove(&peer_key)?;
         }

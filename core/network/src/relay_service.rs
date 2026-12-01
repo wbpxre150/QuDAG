@@ -95,13 +95,17 @@ pub fn relay_keypair_path(data_dir: &Path) -> PathBuf {
 
 /// Load the persisted relay keypair, creating and persisting it on first start.
 ///
-/// The file holds libp2p `Keypair::to_protobuf_encoding()` bytes. It is created
-/// atomically with `create_new(true)` (no clobber) and mode 0600 from creation
-/// (no write-then-chmod window). Read errors are NOT swallowed: only
-/// `ErrorKind::NotFound` falls through to creation — any other read error
-/// (EACCES, EISDIR, …) is a hard startup error, never a silent identity
-/// regeneration. Reads go through a `zeroize::Zeroizing` buffer so the key
-/// material is zeroized at the boundary.
+/// The file holds libp2p `Keypair::to_protobuf_encoding()` bytes. Creation is
+/// atomic: write a `.relay_keypair.bin.tmp.<pid>` sibling with
+/// `create_new(true)` and mode 0600, `write_all` + `sync_all`, then `rename`
+/// onto the final path and flush the directory entry with a `File::open` +
+/// `sync_all`. The tmp+fsync+rename sequence is what makes a zero-length or
+/// half-written final file unreachable from this code — a crashed write
+/// leaves only the tmp file behind (and never a partially populated final
+/// path). Read errors are NOT swallowed: only `ErrorKind::NotFound` falls
+/// through to creation — any other read error (EACCES, EISDIR, …) is a hard
+/// startup error, never a silent identity regeneration. Reads go through a
+/// `zeroize::Zeroizing` buffer so the key material is zeroized at the boundary.
 pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn Error>> {
     std::fs::create_dir_all(data_dir)?;
     let path = relay_keypair_path(data_dir);
@@ -128,23 +132,20 @@ pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn 
     let keypair = identity::Keypair::generate_ed25519();
     let bytes = Zeroizing::new(keypair.to_protobuf_encoding()?);
 
-    // Atomic create-only write with mode 0600 from creation (no write-then-chmod
-    // window, no clobber).
+    // Atomic create-only write with mode 0600 from creation: write a tmp
+    // sibling, fsync, then rename onto the final path and flush the directory
+    // entry (no write-then-chmod window, no clobber). No `create_new` on the
+    // final path, so a crashed write never leaves a half-written
+    // `relay_keypair.bin` behind.
     use std::io::Write;
+    let tmp = data_dir.join(format!(".relay_keypair.bin.tmp.{}", std::process::id()));
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)
+        .open(&tmp)
     {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Lost a race with another process that created the file; re-read
-            // its contents instead of clobbering.
-            let bytes = Zeroizing::new(std::fs::read(&path)?);
-            return Ok(Keypair::from_protobuf_encoding(&bytes[..])
-                .map_err(|e| format!("corrupt relay keypair at {}: {e}", path.display()))?);
-        }
         Err(e) => {
             return Err(format!(
                 "failed to create relay keypair at {}: {}",
@@ -155,6 +156,36 @@ pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn 
         }
     };
     file.write_all(&bytes[..])?;
+    file.sync_all()?;
+    drop(file);
+
+    // A concurrent first-start won the race: the final path now exists. Drop
+    // our tmp and adopt the winner's keypair instead of clobbering it.
+    if path.exists() {
+        let _ = std::fs::remove_file(&tmp);
+        let bytes = Zeroizing::new(std::fs::read(&path)?);
+        return Ok(Keypair::from_protobuf_encoding(&bytes[..])
+            .map_err(|e| format!("corrupt relay keypair at {}: {e}", path.display()))?);
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        return Err(format!(
+            "failed to create relay keypair at {}: {}",
+            path.display(),
+            e
+        )
+        .into());
+    }
+
+    // Flush the directory entry so the rename is durable.
+    if let Err(e) = std::fs::File::open(data_dir).and_then(|d| d.sync_all()) {
+        return Err(format!(
+            "failed to create relay keypair at {}: {}",
+            path.display(),
+            e
+        )
+        .into());
+    }
 
     Ok(keypair)
 }

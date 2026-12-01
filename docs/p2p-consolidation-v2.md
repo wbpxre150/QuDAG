@@ -85,3 +85,8 @@ a privileged relay set.
 - Bootstrap responses are ML-DSA-signed, pinned-key verified and rejected when
   stale (age > `ttl_seconds`) or future-dated. TLS is still optional; the
   signature is the trust anchor.
+- Provider records (kad `AddProvider`) bypass `ValidatingRecordStore`
+  validation and every cap/limiter: `add_provider` is a passthrough
+  (`validating_store.rs` `add_provider`, ~:219-225) and the p2p.rs inbound
+  handler has no `AddProvider` arm. Provider spam is a known, consciously
+  deferred gap, not a bug to silently fix here.
