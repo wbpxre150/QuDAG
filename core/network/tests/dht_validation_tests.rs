@@ -16,8 +16,9 @@ use qudag_network::dht_validation::{
 };
 use qudag_network::p2p::{NetworkConfig, P2PHandle, P2PNode};
 use qudag_network::types::{NetworkAddress, PeerId};
-use libp2p::kad::{Record, RecordKey};
+use libp2p::kad::{ProviderRecord, Record, RecordKey};
 use libp2p::kad::store::RecordStore;
+use libp2p::multiaddr::Multiaddr;
 
 fn make_store(max_record_size: usize) -> ValidatingRecordStore {
     ValidatingRecordStore::with_config(
@@ -519,4 +520,54 @@ async fn test_inbound_put_limiter_blocks_storage() {
 
     a_run.abort();
     d_run.abort();
+}
+
+#[test]
+fn test_reject_malformed_or_overcap_provider_records() {
+    let mut store = make_store(10_000);
+    let key = RecordKey::new(&[7u8; 32]);
+    let valid_addr: Multiaddr = "/ip4/127.0.0.1/tcp/9000".parse().unwrap();
+
+    let mut record = ProviderRecord {
+        key: key.clone(),
+        provider: libp2p::PeerId::random(),
+        expires: None,
+        addresses: vec![valid_addr.clone()],
+    };
+
+    // Valid record: stored and retrievable
+    store.add_provider(record.clone()).unwrap();
+    assert_eq!(store.providers(&key).len(), 1);
+
+    // 33-byte key: rejected
+    record.key = RecordKey::new(&[7u8; 33]);
+    assert!(store.add_provider(record.clone()).is_err());
+
+    // Unspecified IP: rejected
+    record.key = key.clone();
+    record.addresses = vec!["/ip4/0.0.0.0/tcp/9000".parse().unwrap()];
+    assert!(store.add_provider(record.clone()).is_err());
+
+    // Port 0: rejected
+    record.addresses = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+    assert!(store.add_provider(record.clone()).is_err());
+
+    // Empty addresses: rejected
+    record.addresses = vec![];
+    assert!(store.add_provider(record.clone()).is_err());
+
+    // 8 distinct providers fit; a 9th distinct one is rejected
+    record.addresses = vec![valid_addr.clone()];
+    for _ in 0..7 {
+        record.provider = libp2p::PeerId::random();
+        store.add_provider(record.clone()).unwrap();
+    }
+    assert_eq!(store.providers(&key).len(), 8);
+    record.provider = libp2p::PeerId::random();
+    assert!(store.add_provider(record.clone()).is_err());
+
+    // Re-announce of an existing provider on a full key: accepted
+    record.provider = store.providers(&key)[0].provider;
+    store.add_provider(record).unwrap();
+    assert_eq!(store.providers(&key).len(), 8);
 }

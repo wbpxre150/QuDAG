@@ -9,6 +9,7 @@ use libp2p::kad::{
     store::{Error as StoreError, MemoryStore, RecordStore},
     ProviderRecord, Record, RecordKey,
 };
+use libp2p::multiaddr::{Multiaddr, Protocol};
 use libp2p::PeerId as LibP2PPeerId;
 use tracing::warn;
 
@@ -53,6 +54,9 @@ pub struct ValidationConfig {
 
     /// Strict mode: reject all validation errors (vs. warn and accept)
     pub strict_mode: bool,
+
+    /// Maximum number of distinct providers per key
+    pub max_providers_per_key: usize,
 }
 
 impl Default for ValidationConfig {
@@ -63,6 +67,7 @@ impl Default for ValidationConfig {
             reject_unknown_types: true,
             max_record_size: 10_000,
             strict_mode: true,
+            max_providers_per_key: 8,
         }
     }
 }
@@ -72,6 +77,23 @@ fn map_validation_error(e: &ValidationError) -> StoreError {
     match e {
         ValidationError::RecordTooLarge { .. } => StoreError::ValueTooLarge,
         _ => StoreError::MaxRecords,
+    }
+}
+
+/// A provider address must be a dialable host/port pair: an IP or DNS host
+/// followed by a non-zero TCP port. Loopback and private ranges are allowed
+/// (tests and LAN deployments use them); unspecified addresses (0.0.0.0 / ::)
+/// and non-dialable transports (relay, unix, memory) are rejected.
+fn is_plausible_provider_address(addr: &Multiaddr) -> bool {
+    let mut components = addr.iter();
+    match (components.next(), components.next(), components.next()) {
+        (Some(host), Some(Protocol::Tcp(port)), None) if port != 0 => match host {
+            Protocol::Ip4(ip) => !ip.is_unspecified(),
+            Protocol::Ip6(ip) => !ip.is_unspecified(),
+            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) => true,
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -217,7 +239,29 @@ impl RecordStore for ValidatingRecordStore {
     }
 
     fn add_provider(&mut self, record: ProviderRecord) -> Result<(), StoreError> {
-        self.inner.lock().unwrap().add_provider(record)
+        // (a) DHT keys are 32-byte BLAKE3 hashes; reject anything else.
+        if record.key.as_ref().len() != 32 {
+            return Err(StoreError::ValueTooLarge);
+        }
+
+        // (b) Addresses must be non-empty and every one dialable.
+        if record
+            .addresses
+            .iter()
+            .any(|addr| !is_plausible_provider_address(addr))
+            || record.addresses.is_empty()
+        {
+            return Err(StoreError::ValueTooLarge);
+        }
+
+        // (c) Cap distinct providers per key; re-announcements always pass.
+        let mut inner = self.inner.lock().unwrap();
+        let existing = inner.providers(&record.key);
+        let is_existing = existing.iter().any(|r| r.provider == record.provider);
+        if !is_existing && existing.len() >= self.config.max_providers_per_key {
+            return Err(StoreError::MaxProvidedKeys);
+        }
+        inner.add_provider(record)
     }
 
     fn providers(&self, key: &RecordKey) -> Vec<ProviderRecord> {
