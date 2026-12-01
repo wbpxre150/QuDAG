@@ -93,40 +93,51 @@ pub fn relay_keypair_path(data_dir: &Path) -> PathBuf {
     data_dir.join("relay_keypair.bin")
 }
 
+/// Path of the persisted node P2P keypair.
+pub fn node_keypair_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("node_keypair.bin")
+}
+
 /// Per-process counter for unique tmp keypair filenames, so concurrent
-/// `RelayService::new` calls in one process never collide on a tmp name.
+/// keypair creations (relay or node) in one process never collide on a tmp
+/// name.
 static KEYPAIR_TMP_COUNTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Load the persisted relay keypair, creating and persisting it on first start.
+/// Load the persisted keypair, creating and persisting it on first start.
 ///
 /// The file holds libp2p `Keypair::to_protobuf_encoding()` bytes. Creation is
-/// atomic: write a `.relay_keypair.bin.tmp.<pid>` sibling with
-/// `create_new(true)` and mode 0600, `write_all` + `sync_all`, then `rename`
-/// onto the final path and flush the directory entry with a `File::open` +
-/// `sync_all`. The tmp+fsync+rename sequence is what makes a zero-length or
+/// atomic: write a `.{file_name}.tmp.<pid>.<counter>` sibling with
+/// `create_new(true)` and mode 0600, `write_all` + `sync_all`, then
+/// `hard_link` it onto the final path and flush the directory entry with a
+/// `File::open` + `sync_all`. The tmp+fsync+hard_link sequence is what makes a
+/// zero-length or
 /// half-written final file unreachable from this code — a crashed write
 /// leaves only the tmp file behind (and never a partially populated final
 /// path). Read errors are NOT swallowed: only `ErrorKind::NotFound` falls
 /// through to creation — any other read error (EACCES, EISDIR, …) is a hard
 /// startup error, never a silent identity regeneration. Reads go through a
 /// `zeroize::Zeroizing` buffer so the key material is zeroized at the boundary.
-pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn Error>> {
+fn load_or_create_keypair(
+    data_dir: &Path,
+    file_name: &str,
+    kind: &str,
+) -> Result<Keypair, Box<dyn Error>> {
     std::fs::create_dir_all(data_dir)?;
-    let path = relay_keypair_path(data_dir);
+    let path = data_dir.join(file_name);
 
     match std::fs::read(&path) {
         Ok(bytes) => {
             let bytes = Zeroizing::new(bytes);
             let keypair = Keypair::from_protobuf_encoding(&bytes[..])
-                .map_err(|e| format!("corrupt relay keypair at {}: {e}", path.display()))?;
+                .map_err(|e| format!("corrupt {kind} keypair at {}: {e}", path.display()))?;
             return Ok(keypair);
         }
         // Only a missing file means "first start"; anything else is fatal.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(format!(
-                "failed to read relay keypair at {}: {}",
+                "failed to read {kind} keypair at {}: {}",
                 path.display(),
                 e
             )
@@ -144,11 +155,11 @@ pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn 
     // `AlreadyExists` and adopts the winner's file (the old
     // `create_new`+`AlreadyExists` guarantee, without the TOCTOU of
     // `path.exists()` + `rename`). No write-then-chmod window, no clobber, and
-    // a crashed write never leaves a half-written `relay_keypair.bin` behind.
+    // a crashed write never leaves a half-written `{file_name}` behind.
     use std::io::Write;
     use std::sync::atomic::Ordering;
     let tmp = data_dir.join(format!(
-        ".relay_keypair.bin.tmp.{}.{}",
+        ".{file_name}.tmp.{}.{}",
         std::process::id(),
         KEYPAIR_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
@@ -172,7 +183,7 @@ pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn 
                 Ok(f) => f,
                 Err(e) => {
                     return Err(format!(
-                        "failed to create relay keypair tmp at {}: {}",
+                        "failed to create {kind} keypair tmp at {}: {}",
                         tmp.display(),
                         e
                     )
@@ -182,7 +193,7 @@ pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn 
         }
         Err(e) => {
             return Err(format!(
-                "failed to create relay keypair tmp at {}: {}",
+                "failed to create {kind} keypair tmp at {}: {}",
                 tmp.display(),
                 e
             )
@@ -201,7 +212,7 @@ pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn 
             let _ = std::fs::remove_file(&tmp);
             if let Err(e) = std::fs::File::open(data_dir).and_then(|d| d.sync_all()) {
                 return Err(format!(
-                    "failed to create relay keypair at {}: {}",
+                    "failed to create {kind} keypair at {}: {}",
                     path.display(),
                     e
                 )
@@ -215,15 +226,29 @@ pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn 
             let _ = std::fs::remove_file(&tmp);
             let bytes = Zeroizing::new(std::fs::read(&path)?);
             Ok(Keypair::from_protobuf_encoding(&bytes[..])
-                .map_err(|e| format!("corrupt relay keypair at {}: {e}", path.display()))?)
+                .map_err(|e| format!("corrupt {kind} keypair at {}: {e}", path.display()))?)
         }
         Err(e) => Err(format!(
-            "failed to create relay keypair at {}: {}",
+            "failed to create {kind} keypair at {}: {}",
             path.display(),
             e
         )
         .into()),
     }
+}
+
+/// Load the persisted relay keypair, creating and persisting it on first
+/// start. See [`load_or_create_keypair`] for the atomicity and fail-closed
+/// guarantees.
+pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn Error>> {
+    load_or_create_keypair(data_dir, "relay_keypair.bin", "relay")
+}
+
+/// Load the persisted node P2P keypair, creating and persisting it on first
+/// start. The file lives at `<data-dir>/node_keypair.bin`; see
+/// [`load_or_create_keypair`] for the atomicity and fail-closed guarantees.
+pub fn load_or_create_node_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn Error>> {
+    load_or_create_keypair(data_dir, "node_keypair.bin", "node")
 }
 
 /// Shared, observable state of the relay swarm (filled in by the event loop).

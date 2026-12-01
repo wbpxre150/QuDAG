@@ -92,8 +92,11 @@ optional `rocksdb` feature is dropped.
 
 There are no dedicated relay nodes and no relay role flag. Every node runs a
 relay-service swarm on its own thread and port (`--relay-port`, default 8001)
-with a persisted identity (`<data-dir>/relay_keypair.bin`, mode 0600), while its
-client swarm keeps an ephemeral identity. `relay::Status::Enable` plus an
+with a persisted identity (`<data-dir>/relay_keypair.bin`, mode 0600). The
+node's own P2P identity is persisted at `<data-dir>/node_keypair.bin` (mode
+0600) the same way, so the node's PeerId is stable across restarts; the
+attach-mode client behind `address register`/`resolve` is deliberately
+ephemeral (no data dir configured). `relay::Status::Enable` plus an
 explicit external address make the relay advertisement real; the client swarm
 publishes its own relay multiaddr into the DHT so peers can find relays without
 a privileged relay set.
@@ -103,8 +106,12 @@ a privileged relay set.
 - `.dark` removal writes an owner-signed tombstone for the domain record, but
   the per-PeerId index record is removed only locally: libp2p-kad's
   `remove_record` does not propagate, so remote replicas keep the index until
-  its TTL expires. A future peer-index TTL republish (or an index tombstone) is
-  the follow-up.
+  its TTL expires. With the node's PeerId now stable (persisted at
+  `<data-dir>/node_keypair.bin`), a node re-registers its own index record on
+  every start — the residual limitation is that the OLD index record of a
+  rotated identity (one created before the keypair existed) persists until its
+  TTL expires. A future peer-index TTL republish (or an index tombstone) is the
+  follow-up.
 - The relay service advertises `RelaySwarmConfig::advertise_host` (CLI
   `--advertise-host`, default `127.0.0.1`). Set it to the node's reachable
   address for LAN/WAN deployments; the default is only correct for local

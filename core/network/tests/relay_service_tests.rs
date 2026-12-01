@@ -138,7 +138,8 @@ async fn wait_for_connection(
 /// Start a client P2PNode against the relay service's (observed) port.
 ///
 /// Returns the handle and the background run task. The node's own identity is
-/// ephemeral, as in production (the relay swarm owns the long-lived identity).
+/// ephemeral here (no data dir configured); `qudag start` persists it at
+/// `<data-dir>/node_keypair.bin` instead.
 async fn start_client_node(
     relay_port: u16,
     relay_peer_id: PeerId,

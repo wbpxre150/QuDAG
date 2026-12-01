@@ -221,6 +221,12 @@ pub struct NetworkConfig {
     /// autonat-confirmed external address into [`RelaySwarmState::external_addr`]
     /// so the relay swarm's advertised address reflects the confirmed address.
     pub relay_state: Option<Arc<std::sync::Mutex<RelaySwarmState>>>,
+    /// Data directory. When set, the node's own P2P identity is persisted at
+    /// `<data-dir>/node_keypair.bin` (stable PeerId across restarts, with the
+    /// same discipline as the relay keypair). When `None` (the default), the
+    /// identity is ephemeral — e.g. the attach-mode client behind
+    /// `address register`/`resolve`.
+    pub data_dir: Option<std::path::PathBuf>,
     /// Maximum inbound `PutRecord` puts per minute per peer (token bucket).
     /// Defaults to 30. The flood is bounded; records from over-budget peers
     /// are logged and not worth keeping against the store.
@@ -258,6 +264,7 @@ impl Default for NetworkConfig {
             relay_peer_id: None,
             enable_autonat: true,
             relay_state: None,
+            data_dir: None,
             max_inbound_puts_per_minute: 30,
         }
     }
@@ -865,8 +872,14 @@ impl P2PNode {
     /// Creates a new P2P network node with the given configuration
     /// Returns the node and a handle for sending commands
     pub async fn new(config: NetworkConfig) -> Result<(Self, P2PHandle), Box<dyn Error>> {
-        // Generate node identity
-        let local_key = identity::Keypair::generate_ed25519();
+        // Node identity: persisted at `<data-dir>/node_keypair.bin` when a
+        // data dir is configured (same discipline as the relay keypair, so
+        // the PeerId is stable across restarts), ephemeral otherwise (e.g.
+        // the attach-mode client behind `address register`/`resolve`).
+        let local_key = match &config.data_dir {
+            Some(dir) => crate::relay_service::load_or_create_node_keypair(dir)?,
+            None => identity::Keypair::generate_ed25519(),
+        };
         let local_peer_id = LibP2PPeerId::from(local_key.public());
 
         info!("Local peer ID: {}", local_peer_id);

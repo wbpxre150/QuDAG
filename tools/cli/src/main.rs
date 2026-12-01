@@ -2088,6 +2088,7 @@ advertise_host: node_config.advertise_host,
         relay_port: node_config.relay_port,
         relay_peer_id: Some(relay_peer_id),
         relay_state: Some(relay_service.shared_state()),
+        data_dir: Some(node_config.data_dir.clone()),
         ..Default::default()
     };
 
