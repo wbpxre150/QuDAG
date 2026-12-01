@@ -378,23 +378,47 @@ pub trait DhtClient: Send + Sync {
 
 /// Bounded remote read-back: poll `dht.get_remote` until the record is
 /// retrievable from the network (or the local store, which the remote-only
-/// `get_remote` ignores) or the 10 s deadline expires, returning the
-/// caller-supplied error string on deadline. Transient `None`/`Err` results
-/// are retried at 200 ms intervals.
+/// `get_remote` ignores) or the 10 s deadline expires. If every attempt
+/// returned `Err` (dead DHT, adapter timeout), the last error is returned at
+/// the deadline instead of the caller-supplied "not retrievable" message, so
+/// real failures are not masked. Transient `None`/`Err` results are retried at
+/// 200 ms intervals; the sleep yields the worker via `block_in_place` when a
+/// multi-thread runtime is current (so it can spawn a replacement worker),
+/// else it is a plain thread sleep.
 fn read_back_remote(
     dht: &Arc<dyn DhtClient>,
     key: &[u8],
     error_message: &str,
 ) -> Result<Vec<u8>, DarkResolverError> {
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last_error: Option<DarkResolverError> = None;
+    let mut saw_ok = false;
     loop {
-        if let Ok(Some(v)) = dht.get_remote(key) {
-            return Ok(v);
+        match dht.get_remote(key) {
+            Ok(Some(v)) => return Ok(v),
+            Ok(None) => saw_ok = true,
+            Err(e) => last_error = Some(e),
         }
         if Instant::now() >= deadline {
+            // Every attempt errored (dead DHT, adapter timeout): surface the
+            // real error instead of the generic not-retrievable message.
+            if !saw_ok {
+                if let Some(e) = last_error {
+                    return Err(e);
+                }
+            }
             return Err(DarkResolverError::DhtError(error_message.to_string()));
         }
-        std::thread::sleep(Duration::from_millis(200));
+        // Yield the worker so the runtime can spawn a replacement (mirrors
+        // dht_client.rs `require_multi_thread_runtime`); plain sleep otherwise.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle)
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(200)))
+            }
+            _ => std::thread::sleep(Duration::from_millis(200)),
+        }
     }
 }
 
@@ -578,8 +602,16 @@ impl DarkResolver {
             read_back.verify_signature().map_err(|e| {
                 DarkResolverError::DhtError(format!("read-back record signature: {e}"))
             })?;
+            // The read-back must be byte-for-byte the record we published (kad
+            // stores publisher bytes verbatim), so a stale replica copy signed
+            // by a different key cannot satisfy the confirmation.
+            if read_back_domain != value {
+                return Err(DarkResolverError::DhtError(
+                    "read-back record does not match the published record".to_string(),
+                ));
+            }
 
-            read_back_remote(
+            let read_back_index = read_back_remote(
                 dht,
                 &index_key,
                 &format!(
@@ -587,6 +619,11 @@ impl DarkResolver {
                     owner_id
                 ),
             )?;
+            if read_back_index != index_value {
+                return Err(DarkResolverError::DhtError(
+                    "read-back record does not match the published record".to_string(),
+                ));
+            }
         }
 
         Ok(dark_address)
@@ -885,10 +922,10 @@ impl DarkResolver {
             );
             dht.put(&key, &value)?;
 
-            // The per-PeerId index record here is removed only locally;
-            // kad `remove_record` does not propagate, so it persists on remote
-            // replicas until its TTL expires (same limitation as the doc at
-            // remove_domain's doc comment).
+            // The per-PeerId index record is removed only locally; kad
+            // `remove_record` does not propagate, so the index
+            // persists on remote replicas until its TTL expires (same
+            // limitation as the remove_domain doc comment).
             let peer_key = Self::peer_id_to_dht_key(&record.owner_id);
             dht.remove(&peer_key)?;
         }

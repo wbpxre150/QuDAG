@@ -347,6 +347,78 @@ fn test_relay_keypair_survives_torn_write() {
         err
     );
 
+    // (iii) Same-name stale tmp: a stale tmp sibling with this process's pid
+    // prefix (the name a pid-reused first-start would leave behind) must not
+    // break creation — the remove-and-retry path recovers. The tmp-name
+    // counter is process-global and shared across the tests in this binary, so
+    // pre-create a range of candidate names to guarantee a collision with the
+    // one this construction generates.
+    let dir3 = unique_temp_dir();
+    let pid = std::process::id();
+    for i in 0u64..16 {
+        std::fs::write(
+            dir3.join(format!(".relay_keypair.bin.tmp.{pid}.{i}")),
+            b"torn garbage",
+        )
+        .unwrap();
+    }
+    let config3 = RelaySwarmConfig {
+        data_dir: dir3.clone(),
+        relay_port: 0,
+        advertise_host: std::net::Ipv4Addr::LOCALHOST,
+    };
+    let service3 = RelayService::new(config3).unwrap();
+    let keypair3 = service3.keypair_path();
+    let mode3 = std::fs::metadata(&keypair3)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode3, 0o600,
+        "relay_keypair.bin has mode {:o}, expected 600",
+        mode3
+    );
+    drop(service3);
+    let _ = std::fs::remove_dir_all(&dir3);
+
+    // (iv) Concurrent adopt: two `RelayService::new` on a fresh dir must both
+    // succeed and derive the SAME PeerId (the hard_link create-if-absent
+    // guarantees a single winner; the loser adopts it). Which thread wins is
+    // not deterministic and is not asserted.
+    let dir4 = unique_temp_dir();
+    let config4 = RelaySwarmConfig {
+        data_dir: dir4.clone(),
+        relay_port: 0,
+        advertise_host: std::net::Ipv4Addr::LOCALHOST,
+    };
+    let config4b = config4.clone();
+    let t1 = std::thread::spawn(move || {
+        RelayService::new(config4b).map_err(|e| e.to_string())
+    });
+    let t2 = std::thread::spawn(move || RelayService::new(config4).map_err(|e| e.to_string()));
+    let s1 = t1.join().expect("concurrent new #1 panicked").unwrap();
+    let s2 = t2.join().expect("concurrent new #2 panicked").unwrap();
+    assert_eq!(
+        s1.peer_id(),
+        s2.peer_id(),
+        "concurrent first-starts must derive the same relay PeerId"
+    );
+    let keypair4 = s1.keypair_path();
+    let mode4 = std::fs::metadata(&keypair4)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode4, 0o600,
+        "relay_keypair.bin has mode {:o}, expected 600",
+        mode4
+    );
+    drop(s1);
+    drop(s2);
+    let _ = std::fs::remove_dir_all(&dir4);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -630,5 +702,64 @@ async fn test_sweep_removes_idle_circuits() {
             .await
             .expect("circuit_count timed out"),
         0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_relay_admission_atomic_under_concurrency() {
+    let limits = RelayLimits {
+        max_circuits_per_peer: 4,
+        max_circuits: 128,
+        creates_per_minute_per_peer: 30,
+        ..Default::default()
+    };
+    let ctx = start_relay_test_context(false, limits).await;
+
+    // Eight CREATEs from the SAME peer B in flight at once. The early gate in
+    // admit_create cannot see inserts still inside ML-KEM encapsulation, so
+    // several tasks clear it before any insert lands; only the write-lock
+    // re-check in handle_create_cell holds the per-peer bound.
+    let mut joins = Vec::new();
+    for id in 1u32..=8 {
+        let handler = ctx.handler.clone();
+        let peer = ctx.peer_b;
+        joins.push(tokio::spawn(async move {
+            send_create(&handler, id, peer).await
+        }));
+    }
+
+    let results = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut out = Vec::new();
+        for join in joins {
+            out.push(join.await.expect("spawned CREATE task panicked"));
+        }
+        out
+    })
+    .await
+    .expect("waiting for the CREATE tasks timed out");
+
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    let limited = results
+        .iter()
+        .filter(|r| matches!(r, Err(OnionError::ResourceLimit(_))))
+        .count();
+
+    assert!(
+        ok_count <= 4,
+        "per-peer cap of 4 overshot: {} CREATEs admitted",
+        ok_count
+    );
+    assert!(
+        limited >= 4,
+        "expected >= 4 ResourceLimit rejections, got {} ({} Ok)",
+        limited,
+        ok_count
+    );
+    assert_eq!(
+        ok_count,
+        tokio::time::timeout(Duration::from_secs(10), ctx.handler.circuit_count())
+            .await
+            .expect("circuit_count timed out"),
+        "admitted CREATEs must equal the tracked circuit count"
     );
 }

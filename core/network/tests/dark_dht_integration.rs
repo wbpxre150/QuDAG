@@ -446,21 +446,67 @@ async fn test_register_reports_failure_when_replica_rejects() {
     ))));
     let owner_id = PeerId::random();
     let mut rng = rand::thread_rng();
-    let result = resolver_a.register_domain(
-        Some("rejected-publish"),
-        vec![NetworkAddress::new([127, 0, 0, 1], 8080)],
-        None,
-        3600,
-        owner_id,
-        vec![],
-        &mut rng,
-    );
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        resolver_a.register_domain(
+            Some("rejected-publish"),
+            vec![NetworkAddress::new([127, 0, 0, 1], 8080)],
+            None,
+            3600,
+            owner_id,
+            vec![],
+            &mut rng,
+        )
+    })
+    .await
+    .expect("first register timed out");
     let err = result.expect_err("register must report failure when the replica rejects the record");
     assert!(
         err.to_string().contains("not retrievable"),
         "expected a not-retrievable failure, got: {err}"
     );
 
+    // Positive control: node C (default record size) accepts the record, so a
+    // second domain registered through A must succeed — proving replication and
+    // the read-back path work when any replica accepts, so the first register's
+    // Err is attributable to B's rejection rather than routing lag.
+    let (mut node_c, handle_c) = P2PNode::new(test_config()).await.unwrap();
+    node_c.start().await.unwrap();
+    let c_run = tokio::spawn(async move {
+        let _ = node_c.run().await;
+    });
+    let c_peer_id = handle_c.local_peer_id().await;
+    let c_listeners = wait_for_listeners(&handle_c, Duration::from_secs(10)).await;
+    let c_multiaddr = format!("{}/p2p/{}", c_listeners[0], c_peer_id)
+        .parse::<libp2p::core::multiaddr::Multiaddr>()
+        .unwrap();
+    handle_a.dial(c_multiaddr.clone()).await.unwrap();
+    assert!(
+        wait_for_connection(&handle_a, c_peer_id, Duration::from_secs(10)).await,
+        "node A never connected to node C"
+    );
+    handle_a
+        .add_address(c_peer_id, c_multiaddr.clone())
+        .await
+        .unwrap();
+
+    let owner_id2 = PeerId::random();
+    let mut rng2 = rand::thread_rng();
+    let result2 = tokio::time::timeout(Duration::from_secs(15), async {
+        resolver_a.register_domain(
+            Some("accepted-publish"),
+            vec![NetworkAddress::new([127, 0, 0, 1], 8080)],
+            None,
+            3600,
+            owner_id2,
+            vec![],
+            &mut rng2,
+        )
+    })
+    .await
+    .expect("second register timed out");
+    result2.expect("register must succeed when a replica accepts the record");
+
     a_run.abort();
     b_run.abort();
+    c_run.abort();
 }

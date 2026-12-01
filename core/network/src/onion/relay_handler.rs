@@ -295,7 +295,10 @@ impl RelayHandler {
             // admit_create is only an early gate, and concurrent CREATEs can
             // overshoot max_circuits between the two. A late rejection here
             // still consumed rate-window budget in admit_create (pre-existing
-            // behavior), which is acceptable.
+            // behavior), which is acceptable. A re-CREATE of an existing
+            // circuit id (previously a refresh via `insert` overwrite) is now
+            // rejected when the table or per-peer cap is exactly full;
+            // deliberate.
             if circuits.len() >= self.limits.max_circuits {
                 return Err(OnionError::ResourceLimit("circuit table full".into()));
             }

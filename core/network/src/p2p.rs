@@ -1366,26 +1366,54 @@ impl P2PNode {
             }
             kad::Event::InboundRequest { request } => {
                 debug!("Kademlia inbound request: {:?}", request);
-                if let kad::InboundRequest::PutRecord {
-                    source,
-                    record: Some(record),
-                    ..
-                } = request
-                {
-                    if !self.inbound_put_limiter.allow(&source) {
-                        warn!("Inbound PutRecord rate limit exceeded {source}; dropping record");
-                        return Ok(());
-                    }
-                    match self.swarm.behaviour_mut().kademlia.store_mut().put(record) {
-                        Ok(()) => {
-                            debug!("Stored inbound record {source}");
+                match request {
+                    kad::InboundRequest::PutRecord {
+                        source,
+                        record: Some(record),
+                        ..
+                    } => {
+                        if !self.inbound_put_limiter.allow(&source) {
+                            warn!("Inbound PutRecord rate limit exceeded {source}; dropping record");
+                            return Ok(());
                         }
-                        Err(e) => {
-                            warn!("Rejected inbound record {source}: {e}");
+                        match self.swarm.behaviour_mut().kademlia.store_mut().put(record) {
+                            Ok(()) => {
+                                debug!("Stored inbound record {source}");
+                            }
+                            Err(e) => {
+                                warn!("Rejected inbound record {source}: {e}");
+                            }
                         }
                     }
+                    // `record.provider` is the authenticated source peer: kad
+                    // 0.49 drops AddProvider messages whose claimed node_id
+                    // differs from the connection remote before emitting the
+                    // event (behaviour.rs `HandlerEvent::AddProvider` guard), so
+                    // the per-peer limiter keys off an identity a remote cannot
+                    // spoof.
+                    kad::InboundRequest::AddProvider { record: Some(record) } => {
+                        let source = record.provider;
+                        if !self.inbound_put_limiter.allow(&source) {
+                            warn!("Inbound AddProvider rate limit exceeded {source}; dropping record");
+                            return Ok(());
+                        }
+                        match self
+                            .swarm
+                            .behaviour_mut()
+                            .kademlia
+                            .store_mut()
+                            .add_provider(record)
+                        {
+                            Ok(()) => {
+                                debug!("Stored inbound provider record {source}");
+                            }
+                            Err(e) => {
+                                warn!("Rejected inbound provider record {source}: {e}");
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                // AddProvider stays unhandled (documented gap, issue J).
             }
             kad::Event::OutboundQueryProgressed {
                 id,

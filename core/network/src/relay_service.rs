@@ -93,6 +93,11 @@ pub fn relay_keypair_path(data_dir: &Path) -> PathBuf {
     data_dir.join("relay_keypair.bin")
 }
 
+/// Per-process counter for unique tmp keypair filenames, so concurrent
+/// `RelayService::new` calls in one process never collide on a tmp name.
+static KEYPAIR_TMP_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Load the persisted relay keypair, creating and persisting it on first start.
 ///
 /// The file holds libp2p `Keypair::to_protobuf_encoding()` bytes. Creation is
@@ -132,13 +137,21 @@ pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn 
     let keypair = identity::Keypair::generate_ed25519();
     let bytes = Zeroizing::new(keypair.to_protobuf_encoding()?);
 
-    // Atomic create-only write with mode 0600 from creation: write a tmp
-    // sibling, fsync, then rename onto the final path and flush the directory
-    // entry (no write-then-chmod window, no clobber). No `create_new` on the
-    // final path, so a crashed write never leaves a half-written
-    // `relay_keypair.bin` behind.
+    // Atomic create-if-absent with mode 0600 from creation: write a uniquely
+    // named tmp sibling (pid + a per-process counter), fsync it, then
+    // `hard_link` it onto the final path. `hard_link` is std-only,
+    // same-filesystem, and creates exactly one winner; the loser gets
+    // `AlreadyExists` and adopts the winner's file (the old
+    // `create_new`+`AlreadyExists` guarantee, without the TOCTOU of
+    // `path.exists()` + `rename`). No write-then-chmod window, no clobber, and
+    // a crashed write never leaves a half-written `relay_keypair.bin` behind.
     use std::io::Write;
-    let tmp = data_dir.join(format!(".relay_keypair.bin.tmp.{}", std::process::id()));
+    use std::sync::atomic::Ordering;
+    let tmp = data_dir.join(format!(
+        ".relay_keypair.bin.tmp.{}.{}",
+        std::process::id(),
+        KEYPAIR_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -146,10 +159,31 @@ pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn 
         .open(&tmp)
     {
         Ok(f) => f,
+        // Same-name stale tmp (only possible via pid reuse, since the counter
+        // is per-process): remove it and retry the create exactly once.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create relay keypair tmp at {}: {}",
+                        tmp.display(),
+                        e
+                    )
+                    .into())
+                }
+            }
+        }
         Err(e) => {
             return Err(format!(
-                "failed to create relay keypair at {}: {}",
-                path.display(),
+                "failed to create relay keypair tmp at {}: {}",
+                tmp.display(),
                 e
             )
             .into())
@@ -159,35 +193,37 @@ pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn 
     file.sync_all()?;
     drop(file);
 
-    // A concurrent first-start won the race: the final path now exists. Drop
-    // our tmp and adopt the winner's keypair instead of clobbering it.
-    if path.exists() {
-        let _ = std::fs::remove_file(&tmp);
-        let bytes = Zeroizing::new(std::fs::read(&path)?);
-        return Ok(Keypair::from_protobuf_encoding(&bytes[..])
-            .map_err(|e| format!("corrupt relay keypair at {}: {e}", path.display()))?);
-    }
-
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        return Err(format!(
+    // Atomically create the final path from the tmp: exactly one winner.
+    match std::fs::hard_link(&tmp, &path) {
+        Ok(()) => {
+            // We are the single winner: drop our tmp (the final path is the
+            // link that remains) and flush the directory entry so it is durable.
+            let _ = std::fs::remove_file(&tmp);
+            if let Err(e) = std::fs::File::open(data_dir).and_then(|d| d.sync_all()) {
+                return Err(format!(
+                    "failed to create relay keypair at {}: {}",
+                    path.display(),
+                    e
+                )
+                .into());
+            }
+            Ok(keypair)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A concurrent first-start already won: drop our tmp and adopt the
+            // winner's keypair instead of clobbering it.
+            let _ = std::fs::remove_file(&tmp);
+            let bytes = Zeroizing::new(std::fs::read(&path)?);
+            Ok(Keypair::from_protobuf_encoding(&bytes[..])
+                .map_err(|e| format!("corrupt relay keypair at {}: {e}", path.display()))?)
+        }
+        Err(e) => Err(format!(
             "failed to create relay keypair at {}: {}",
             path.display(),
             e
         )
-        .into());
+        .into()),
     }
-
-    // Flush the directory entry so the rename is durable.
-    if let Err(e) = std::fs::File::open(data_dir).and_then(|d| d.sync_all()) {
-        return Err(format!(
-            "failed to create relay keypair at {}: {}",
-            path.display(),
-            e
-        )
-        .into());
-    }
-
-    Ok(keypair)
 }
 
 /// Shared, observable state of the relay swarm (filled in by the event loop).
