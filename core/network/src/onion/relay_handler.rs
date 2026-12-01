@@ -92,6 +92,8 @@ pub struct RelayLimits {
     pub creates_per_minute_per_peer: u32,
     /// Circuits idle for longer than this are swept.
     pub max_idle: Duration,
+    /// Circuits older than this are swept even if active.
+    pub max_circuit_duration: Duration,
 }
 
 impl Default for RelayLimits {
@@ -101,6 +103,7 @@ impl Default for RelayLimits {
             max_circuits_per_peer: 4,
             creates_per_minute_per_peer: 30,
             max_idle: Duration::from_secs(120),
+            max_circuit_duration: Duration::from_secs(600),
         }
     }
 }
@@ -159,21 +162,30 @@ impl RelayHandler {
         self
     }
 
-    /// Sweep circuits that have been idle beyond `max_idle`, plus any
-    /// reverse-map entries pointing at them. Bounded work: called from the
-    /// CREATE path so no background task is needed.
+    /// Sweep circuits that have been idle beyond `max_idle` or older than
+    /// `max_circuit_duration` (even if active), plus any reverse-map entries
+    /// pointing at them, and prune CREATE windows for peers with no recent
+    /// activity. Bounded work: called from the CREATE path so no background
+    /// task is needed.
     pub async fn sweep_idle_circuits(&self) {
         let max_idle = self.limits.max_idle;
+        let max_circuit_duration = self.limits.max_circuit_duration;
         let now = Instant::now();
         let mut stale: Vec<u32> = Vec::new();
         {
             let circuits = self.circuits.read().await;
             for (id, circuit) in circuits.iter() {
-                if now.duration_since(circuit.last_activity) > max_idle {
+                if now.duration_since(circuit.last_activity) > max_idle
+                    || now.duration_since(circuit.created_at) > max_circuit_duration
+                {
                     stale.push(*id);
                 }
             }
         }
+        self.create_windows
+            .write()
+            .await
+            .retain(|_, (_, window_start)| window_start.elapsed() <= Duration::from_secs(60));
         if stale.is_empty() {
             return;
         }
@@ -279,6 +291,19 @@ impl RelayHandler {
 
         {
             let mut circuits = self.circuits.write().await;
+            // Re-check both caps under the same write lock as the insert:
+            // admit_create is only an early gate, and concurrent CREATEs can
+            // overshoot max_circuits between the two. A late rejection here
+            // still consumed rate-window budget in admit_create (pre-existing
+            // behavior), which is acceptable.
+            if circuits.len() >= self.limits.max_circuits {
+                return Err(OnionError::ResourceLimit("circuit table full".into()));
+            }
+            if circuits.values().filter(|c| c.prev_hop == peer_id).count()
+                >= self.limits.max_circuits_per_peer
+            {
+                return Err(OnionError::ResourceLimit("per-peer circuit cap".into()));
+            }
             circuits.insert(
                 cell.circuit_id,
                 RelayCircuit {

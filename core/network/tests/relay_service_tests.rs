@@ -8,11 +8,16 @@
 //!   relay PeerId is identical across restarts.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libp2p::core::multiaddr::{Multiaddr, Protocol};
 use libp2p::PeerId;
-use qudag_network::p2p::{NetworkConfig, P2PHandle, P2PNode};
+use qudag_crypto::ml_kem::MlKem768;
+use qudag_network::onion::cells::{Cell, CellCommand, CreatePayload, HandshakeType};
+use qudag_network::onion::exit_node::ExitNode;
+use qudag_network::onion::relay_handler::{RelayHandler, RelayLimits};
+use qudag_network::onion::OnionError;
+use qudag_network::p2p::{NetworkConfig, P2PEvent, P2PHandle, P2PNode};
 use qudag_network::relay_service::{RelayService, RelaySwarmConfig};
 
 /// Give the relay swarm / swarms enough time to come up and exchange identifies.
@@ -291,4 +296,287 @@ advertise_host: std::net::Ipv4Addr::LOCALHOST,
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: relay circuit bounds (issue C, E, F)
+// ---------------------------------------------------------------------------
+
+/// Test config for a plain node (no relay swarm).
+fn test_network_config() -> NetworkConfig {
+    NetworkConfig {
+        listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+        enable_mdns: false,
+        ..Default::default()
+    }
+}
+
+/// Wait (bounded) until `handle` reports at least one listener.
+async fn wait_for_listeners(handle: &P2PHandle, timeout: Duration) -> Vec<Multiaddr> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let listeners = handle.listeners().await;
+        if !listeners.is_empty() {
+            return listeners;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node did not report any listeners within {:?}",
+            timeout
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Start A (relay under test) and the CREATE-sender node(s) B and C as real
+/// P2PNodes. A hosts the handler under test; B and C are real connected
+/// peers of A, so the CREATED send_cell in handle_create_cell succeeds and
+/// accepted CREATEs return Ok(()).
+struct RelayTestContext {
+    handler: RelayHandler,
+    peer_b: PeerId,
+    peer_c: Option<PeerId>,
+    runs: Vec<tokio::task::JoinHandle<()>>,
+    _event_rx: tokio::sync::mpsc::UnboundedReceiver<P2PEvent>,
+}
+
+impl Drop for RelayTestContext {
+    fn drop(&mut self) {
+        for run in &self.runs {
+            run.abort();
+        }
+    }
+}
+
+async fn start_relay_test_context(with_c: bool, limits: RelayLimits) -> RelayTestContext {
+    // Node A: the relay under test. The run task must be spawned right
+    // after start(), before any handle command is sent.
+    let (mut node_a, handle_a) = P2PNode::new(test_network_config()).await.unwrap();
+    node_a.start().await.unwrap();
+    let a_run = tokio::spawn(async move {
+        let _ = node_a.run().await;
+    });
+    let a_peer_id = tokio::time::timeout(Duration::from_secs(10), handle_a.local_peer_id())
+        .await
+        .expect("node A local_peer_id timed out");
+    let a_listeners = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_listeners(&handle_a, Duration::from_secs(10)),
+    )
+    .await
+    .expect("node A listeners timed out");
+    let a_addr = format!("{}/p2p/{}", a_listeners[0], a_peer_id)
+        .parse::<Multiaddr>()
+        .unwrap();
+
+    // Node B: CREATE sender; dials A.
+    let (mut node_b, handle_b) = P2PNode::new(test_network_config()).await.unwrap();
+    node_b.start().await.unwrap();
+    let b_run = tokio::spawn(async move {
+        let _ = node_b.run().await;
+    });
+    let b_peer_id = tokio::time::timeout(Duration::from_secs(10), handle_b.local_peer_id())
+        .await
+        .expect("node B local_peer_id timed out");
+    tokio::time::timeout(Duration::from_secs(10), handle_b.dial(a_addr.clone()))
+        .await
+        .expect("node B dial timed out")
+        .unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_for_connection(&handle_b, a_peer_id, Duration::from_secs(10))
+        )
+        .await
+        .unwrap_or(false),
+        "node B never connected to node A"
+    );
+
+    // Node C (optional): CREATE sender; dials A.
+    let (peer_c, c_run) = if with_c {
+        let (mut node_c, handle_c) = P2PNode::new(test_network_config()).await.unwrap();
+        node_c.start().await.unwrap();
+        let c_run = tokio::spawn(async move {
+            let _ = node_c.run().await;
+        });
+        let c_peer_id = tokio::time::timeout(Duration::from_secs(10), handle_c.local_peer_id())
+            .await
+            .expect("node C local_peer_id timed out");
+        tokio::time::timeout(Duration::from_secs(10), handle_c.dial(a_addr))
+            .await
+            .expect("node C dial timed out")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                wait_for_connection(&handle_c, a_peer_id, Duration::from_secs(10))
+            )
+            .await
+            .unwrap_or(false),
+            "node C never connected to node A"
+        );
+        (Some(c_peer_id), Some(c_run))
+    } else {
+        (None, None)
+    };
+
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<P2PEvent>();
+    let handler = RelayHandler::new(
+        handle_a.clone(),
+        handle_a.cell_reception(),
+        ExitNode::new(),
+        event_tx,
+        tokio::time::timeout(Duration::from_secs(10), handle_a.local_peer_id())
+            .await
+            .expect("node A local_peer_id timed out"),
+        Duration::from_secs(5),
+    )
+    .with_limits(limits);
+
+    let mut runs = vec![a_run, b_run];
+    if let Some(c_run) = c_run {
+        runs.push(c_run);
+    }
+
+    RelayTestContext {
+        handler,
+        peer_b: b_peer_id,
+        peer_c,
+        runs,
+        _event_rx: event_rx,
+    }
+}
+
+/// Build a CREATE cell with a fresh ML-KEM-768 keypair, mirroring
+/// circuit_builder.rs (fields onion/cells.rs:218-230).
+fn create_cell(id: u32) -> Cell {
+    let (public_key, _secret_key) = MlKem768::keygen().unwrap();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let create_payload = CreatePayload {
+        mlkem_public_key: public_key.as_bytes().to_vec(),
+        handshake_type: HandshakeType::MlKem768,
+        ephemeral_peer_id: None,
+        timestamp,
+    };
+    Cell::from_payload(id, CellCommand::Create, &create_payload).unwrap()
+}
+
+/// Send a CREATE cell with a bounded timeout so a hang surfaces as a
+/// failure instead of a stall.
+async fn send_create(handler: &RelayHandler, id: u32, peer: PeerId) -> Result<(), OnionError> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        handler.handle_create_cell(create_cell(id), peer),
+    )
+    .await
+    .expect("handle_create_cell timed out")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_relay_circuit_table_bounded() {
+    let limits = RelayLimits {
+        max_circuits: 4,
+        max_circuits_per_peer: 2,
+        ..Default::default()
+    };
+    let ctx = start_relay_test_context(true, limits).await;
+    let peer_c = ctx.peer_c.expect("node C started");
+
+    // B: ids 1, 2 accepted (per-peer cap 2); id 3 rejected (per-peer cap).
+    assert!(send_create(&ctx.handler, 1, ctx.peer_b).await.is_ok());
+    assert!(send_create(&ctx.handler, 2, ctx.peer_b).await.is_ok());
+    let err = send_create(&ctx.handler, 3, ctx.peer_b).await.unwrap_err();
+    assert!(
+        matches!(err, OnionError::ResourceLimit(_)),
+        "expected ResourceLimit for B id 3, got {:?}",
+        err
+    );
+
+    // C: ids 3, 4 accepted; id 5 rejected (total cap 4).
+    assert!(send_create(&ctx.handler, 3, peer_c).await.is_ok());
+    assert!(send_create(&ctx.handler, 4, peer_c).await.is_ok());
+    let err = send_create(&ctx.handler, 5, peer_c).await.unwrap_err();
+    assert!(
+        matches!(err, OnionError::ResourceLimit(_)),
+        "expected ResourceLimit for C id 5, got {:?}",
+        err
+    );
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), ctx.handler.circuit_count())
+            .await
+            .expect("circuit_count timed out"),
+        4
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_relay_create_rate_limited() {
+    let limits = RelayLimits {
+        creates_per_minute_per_peer: 3,
+        ..Default::default()
+    };
+    let ctx = start_relay_test_context(false, limits).await;
+
+    // B: ids 1..3 accepted; id 4 rejected (rate limit).
+    assert!(send_create(&ctx.handler, 1, ctx.peer_b).await.is_ok());
+    assert!(send_create(&ctx.handler, 2, ctx.peer_b).await.is_ok());
+    assert!(send_create(&ctx.handler, 3, ctx.peer_b).await.is_ok());
+    let err = send_create(&ctx.handler, 4, ctx.peer_b).await.unwrap_err();
+    assert!(
+        matches!(err, OnionError::ResourceLimit(_)),
+        "expected ResourceLimit for B id 4, got {:?}",
+        err
+    );
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), ctx.handler.circuit_count())
+            .await
+            .expect("circuit_count timed out"),
+        3
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sweep_removes_idle_circuits() {
+    // (i) idle sweep: last_activity beyond max_idle.
+    let limits = RelayLimits {
+        max_idle: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let ctx = start_relay_test_context(false, limits).await;
+    assert!(send_create(&ctx.handler, 1, ctx.peer_b).await.is_ok());
+    assert!(send_create(&ctx.handler, 2, ctx.peer_b).await.is_ok());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(10), ctx.handler.sweep_idle_circuits())
+        .await
+        .expect("sweep_idle_circuits timed out");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), ctx.handler.circuit_count())
+            .await
+            .expect("circuit_count timed out"),
+        0
+    );
+
+    // (ii) duration sweep: created_at beyond max_circuit_duration only
+    // (max_idle default 120 s, so only created_at triggers).
+    let limits = RelayLimits {
+        max_circuit_duration: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let ctx = start_relay_test_context(false, limits).await;
+    assert!(send_create(&ctx.handler, 1, ctx.peer_b).await.is_ok());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(10), ctx.handler.sweep_idle_circuits())
+        .await
+        .expect("sweep_idle_circuits timed out");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), ctx.handler.circuit_count())
+            .await
+            .expect("circuit_count timed out"),
+        0
+    );
 }
