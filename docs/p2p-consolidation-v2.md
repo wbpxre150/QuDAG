@@ -61,6 +61,33 @@ here. The dangling commented-out `P2PNode` field/import in
 `core/network/src/transport.rs` was **removed** so no security-relevant hook is
 left commented out and misleading.
 
+## rocksdb / libz-sys blocker
+
+`RUSTSEC-2026-0544` (libz-sys < 1.1.33) is reachable only through the optional
+`rocksdb` feature of `qudag-protocol` (`rocksdb = ["dep:rocksdb"]`, off by
+default), so the default build never compiles the vulnerable crate. A measured
+attempt to clear it: `cargo update -p libz-sys --precise 1.1.33` moves the
+lockfile cleanly (libz-sys 1.1.31 → 1.1.33; `rocksdb` 0.22.0 and
+`librocksdb-sys` 0.16.0+8.10.0 unchanged), and `libz-sys 1.1.33` compiles, but
+`cargo build -p qudag-protocol --features rocksdb` then fails while
+`librocksdb-sys` compiles its bundled RocksDB C++ tree (elapsed 6m27s), with
+GCC 16.2.1:
+
+```text
+warning: librocksdb-sys@0.16.0+8.10.0: rocksdb/db/blob/blob_file_meta.h:28:7: error: 'uint64_t' not declared
+warning: librocksdb-sys@0.16.0+8.10.0: 28 | uint64_t blob_file_number, uint64_t total_blob_count,
+warning: librocksdb-sys@0.16.0+8.10.0: | ^~~~~~~~
+warning: librocksdb-sys@0.16.0+8.10.0: rocksdb/db/blob/blob_file_meta.h:15:1: note: 'uint64_t' defined in '<cstdint>'; probably fixable by '#include <cstdint>'
+```
+
+The bundled RocksDB 8.10 headers rely on a transitive `<cstdint>` include that
+GCC 16's libstdc++ no longer provides (the cc-rs invocation of `c++` on
+`rocksdb/trace_replay/trace_record.cc` exits 1). This is a toolchain
+incompatibility in `librocksdb-sys`, not a `libz-sys` problem. The lockfile
+bump was reverted; `RUSTSEC-2026-0544` stays ignored in `.cargo/audit.toml` and
+`deny.toml` until `librocksdb-sys` ships a GCC-16-compatible RocksDB or the
+optional `rocksdb` feature is dropped.
+
 ## Relay topology note
 
 There are no dedicated relay nodes and no relay role flag. Every node runs a
