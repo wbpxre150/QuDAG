@@ -411,7 +411,13 @@ async fn test_inbound_put_limiter_blocks_storage() {
         .unwrap();
 
     // Flooder B: dials A, puts 4 valid .dark records
-    let (mut node_b, handle_b) = P2PNode::new(node_config()).await.unwrap();
+    // Single-replica publish path: the default floored-majority quorum needs >=2 reachable peers, so this test deliberately exercises the constrained-peer configuration.
+    let (mut node_b, handle_b) = P2PNode::new(NetworkConfig {
+        dht_put_quorum: libp2p::kad::Quorum::One,
+        ..node_config()
+    })
+    .await
+    .unwrap();
     node_b.start().await.unwrap();
     let b_run = tokio::spawn(async move {
         let _ = node_b.run().await;

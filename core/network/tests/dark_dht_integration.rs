@@ -69,7 +69,13 @@ async fn test_dark_domain_resolves_across_nodes() {
         .unwrap();
 
     // Spawn node A; A dials B
-    let (mut node_a, handle_a) = P2PNode::new(test_config()).await.unwrap();
+    // Single-replica publish path: the default floored-majority quorum needs >=2 reachable peers, so this test deliberately exercises the constrained-peer configuration.
+    let (mut node_a, handle_a) = P2PNode::new(NetworkConfig {
+        dht_put_quorum: libp2p::kad::Quorum::One,
+        ..test_config()
+    })
+    .await
+    .unwrap();
     node_a.start().await.unwrap();
     let a_run = tokio::spawn(async move {
         let _ = node_a.run().await;
@@ -422,7 +428,13 @@ async fn test_register_reports_failure_when_replica_rejects() {
         .unwrap();
 
     // Spawn node A; A dials B
-    let (mut node_a, handle_a) = P2PNode::new(test_config()).await.unwrap();
+    // Single-replica publish path: the default floored-majority quorum needs >=2 reachable peers, so this test deliberately exercises the constrained-peer configuration.
+    let (mut node_a, handle_a) = P2PNode::new(NetworkConfig {
+        dht_put_quorum: libp2p::kad::Quorum::One,
+        ..test_config()
+    })
+    .await
+    .unwrap();
     node_a.start().await.unwrap();
     let a_run = tokio::spawn(async move {
         let _ = node_a.run().await;
