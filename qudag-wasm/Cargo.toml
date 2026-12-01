@@ -48,8 +48,8 @@ uuid = { version = "1.6", features = ["v4", "js"] }
 # WASM-compatible crypto libraries (pure Rust, no C dependencies)
 aes-gcm = { version = "0.10" }
 argon2 = { version = "0.5" }
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 sha2 = { version = "0.10" }
 sha3 = { version = "0.10" }
 chacha20poly1305 = { version = "0.10" }

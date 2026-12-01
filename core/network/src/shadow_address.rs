@@ -280,7 +280,7 @@ impl DefaultShadowAddressHandler {
         _recipient_spend_key: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>, [u8; 32]), ShadowAddressError> {
         // Generate ephemeral keypair
-        let ephemeral_secret = EphemeralSecret::random_from_rng(thread_rng());
+        let ephemeral_secret = EphemeralSecret::random();
         let ephemeral_public = PublicKey::from(&ephemeral_secret);
 
         // Create shared secret

@@ -43,14 +43,13 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-feature
 dashmap = "5.5"
 async-trait = "0.1"
 ring = "0.17"
-curve25519-dalek = "4.1"
 zeroize = { version = "1.7", features = ["zeroize_derive"] }
 hex = { workspace = true }
 bytes = "1.5"
 
 # Crypto
-x25519-dalek = "2.0"
-ed25519-dalek = "2.1"
+x25519-dalek = { version = "3.0", features = ["getrandom"] }
+ed25519-dalek = "3.0"
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
 sha2 = "0.10"

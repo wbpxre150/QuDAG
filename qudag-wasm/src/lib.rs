@@ -22,7 +22,6 @@ pub mod crypto {
 }
 
 // Crypto abstraction layer (disabled for initial build)
-// pub mod crypto_abstraction;
 // pub mod crypto_traits;
 // pub mod crypto_unified;
 

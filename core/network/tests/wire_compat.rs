@@ -17,7 +17,7 @@ use qudag_crypto::ml_dsa::MlDsaKeyPair;
 use qudag_network::dark_resolver::DarkDomainRecord;
 use qudag_network::dht_validation::DARK_DOMAIN_RECORD_PREFIX;
 use qudag_network::types::{NetworkAddress, PeerId};
-use rand::{CryptoRng, RngCore};
+use x25519_dalek::rand_core::{Infallible, TryCryptoRng, TryRng};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
 // ---------------------------------------------------------------------------
@@ -174,39 +174,37 @@ const RFC7748_SHARED_SECRET: [u8; 32] = [
 /// Test-only RNG whose `fill_bytes` emits one fixed 32-byte value.
 ///
 /// `EphemeralSecret` (the type `shadow_address.rs` uses) has no ungated
-/// fixed-scalar constructor in x25519-dalek 2.x (`StaticSecret` is behind
+/// fixed-scalar constructor in x25519-dalek 3.x (`StaticSecret` is behind
 /// the `static_secrets` feature), but `random_from_rng` only calls
 /// `fill_bytes` on 32 bytes and wraps them — so feeding it a fixed RNG is
 /// an equivalent fixed-scalar constructor.
 struct FixedScalarRng([u8; 32]);
 
-impl RngCore for FixedScalarRng {
-    fn next_u32(&mut self) -> u32 {
-        u32::from_le_bytes(self.0[0..4].try_into().unwrap())
+impl TryRng for FixedScalarRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(u32::from_le_bytes(self.0[0..4].try_into().unwrap()))
     }
 
-    fn next_u64(&mut self) -> u64 {
-        u64::from_le_bytes(self.0[0..8].try_into().unwrap())
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(u64::from_le_bytes(self.0[0..8].try_into().unwrap()))
     }
 
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
         for chunk in dest.chunks_mut(32) {
             chunk.copy_from_slice(&self.0[..chunk.len()]);
         }
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
-        self.fill_bytes(dest);
         Ok(())
     }
 }
 
-impl CryptoRng for FixedScalarRng {}
+impl TryCryptoRng for FixedScalarRng {}
 
 #[test]
 fn test_x25519_rfc7748_kat() {
-    let alice_secret = EphemeralSecret::random_from_rng(FixedScalarRng(RFC7748_ALICE_SECRET));
-    let bob_secret = EphemeralSecret::random_from_rng(FixedScalarRng(RFC7748_BOB_SECRET));
+    let alice_secret = EphemeralSecret::random_from_rng(&mut FixedScalarRng(RFC7748_ALICE_SECRET));
+    let bob_secret = EphemeralSecret::random_from_rng(&mut FixedScalarRng(RFC7748_BOB_SECRET));
     let alice_public = PublicKey::from(&alice_secret);
     let bob_public = PublicKey::from(&bob_secret);
 
