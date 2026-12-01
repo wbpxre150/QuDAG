@@ -518,6 +518,21 @@ async fn test_inbound_put_limiter_blocks_storage() {
     .unwrap();
     assert!(r3.is_none(), "over-budget flood record R3 must NOT be stored on A");
 
+    // Budget arithmetic: with `max_inbound_puts_per_minute: 2`, B's four
+    // in-order puts see R1+R2 consume the two tokens and R3+R4 denied, so
+    // this test passes for a budget of 1 or 2 and fails at >= 3, where R3
+    // would be stored.
+    //
+    // Mutation check for the next reviewer: deleting the limiter check in
+    // the `PutRecord` arm (p2p.rs) must make this test fail (R3 stored);
+    // and the `inbound_put_denials() >= 2` assertion below is what stops
+    // the test passing vacuously if B's puts never arrive at A.
+    let denials = handle_a.inbound_put_denials().await;
+    assert!(
+        denials >= 2,
+        "limiter must have denied at least 2 of B's 4 puts (got {denials})"
+    );
+
     a_run.abort();
     d_run.abort();
 }

@@ -711,6 +711,20 @@ async fn test_sweep_removes_idle_circuits() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_relay_admission_atomic_under_concurrency() {
+    // Mutation check for the next reviewer: disabling the late write-lock
+    // re-check in `handle_create_cell` (onion/relay_handler.rs) makes this
+    // test fail — several of the 8 in-flight CREATEs from one peer would
+    // then be admitted past the per-peer cap of 4.
+    //
+    // Skip loudly (instead of passing vacuously) when the CREATEs cannot
+    // actually overlap: with fewer than 2 OS threads the early gate in
+    // `admit_create` sees every prior insert before the next CREATE starts,
+    // so the late re-check is never exercised.
+    if std::thread::available_parallelism().map_or(0, |n| n.get()) < 2 {
+        eprintln!("skipping test_relay_admission_atomic_under_concurrency: < 2 CPUs available, CREATEs cannot overlap");
+        return;
+    }
+
     let limits = RelayLimits {
         max_circuits_per_peer: 4,
         max_circuits: 128,

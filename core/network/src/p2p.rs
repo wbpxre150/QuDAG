@@ -393,6 +393,10 @@ pub enum P2PCommand {
     GetListeners {
         response: oneshot::Sender<Vec<Multiaddr>>,
     },
+    /// Get the number of inbound puts denied by the per-peer rate limiter
+    GetInboundPutDenials {
+        response: oneshot::Sender<u64>,
+    },
     /// Add a peer address to the Kademlia routing table
     AddAddress {
         peer_id: LibP2PPeerId,
@@ -793,6 +797,20 @@ impl P2PHandle {
         }
     }
 
+    /// Get the number of inbound puts denied by the per-peer rate limiter
+    pub async fn inbound_put_denials(&self) -> u64 {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .command_tx
+            .send(P2PCommand::GetInboundPutDenials { response: tx })
+            .is_ok()
+        {
+            rx.await.unwrap_or_default()
+        } else {
+            0
+        }
+    }
+
     /// Get the next network event
     pub async fn next_event(&self) -> Option<P2PEvent> {
         let mut event_rx = self.event_rx.lock().await;
@@ -871,6 +889,12 @@ impl P2PHandle {
 }
 
 impl P2PNode {
+    /// Total number of inbound puts denied by the per-peer rate limiter
+    /// (test/debug aid).
+    pub fn inbound_put_denials(&self) -> u64 {
+        self.inbound_put_limiter.denied_count()
+    }
+
     /// Creates a new P2P network node with the given configuration
     /// Returns the node and a handle for sending commands
     pub async fn new(config: NetworkConfig) -> Result<(Self, P2PHandle), Box<dyn Error>> {
@@ -2129,6 +2153,9 @@ impl P2PNode {
             P2PCommand::GetListeners { response } => {
                 let listeners = self.swarm.listeners().cloned().collect();
                 let _ = response.send(listeners);
+            }
+            P2PCommand::GetInboundPutDenials { response } => {
+                let _ = response.send(self.inbound_put_denials());
             }
             P2PCommand::AddAddress {
                 peer_id,

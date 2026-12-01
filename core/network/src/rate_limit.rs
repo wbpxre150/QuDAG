@@ -7,6 +7,7 @@
 //! and an observable signal when a peer floods.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use libp2p::PeerId;
@@ -32,6 +33,8 @@ pub struct PerPeerPutRateLimiter {
     prune_every: u32,
     /// Counter of `allow` calls since the last prune sweep.
     checks_since_prune: u32,
+    /// Total number of `allow` calls denied across all peers.
+    denied: AtomicU64,
 }
 
 impl PerPeerPutRateLimiter {
@@ -42,6 +45,7 @@ impl PerPeerPutRateLimiter {
             buckets: HashMap::new(),
             prune_every: 256,
             checks_since_prune: 0,
+            denied: AtomicU64::new(0),
         }
     }
 
@@ -67,6 +71,7 @@ impl PerPeerPutRateLimiter {
             self.maybe_prune();
             true
         } else {
+            self.denied.fetch_add(1, Ordering::Relaxed);
             self.maybe_prune();
             false
         }
@@ -88,6 +93,11 @@ impl PerPeerPutRateLimiter {
     /// Current number of tracked peers (test/debug aid).
     pub fn tracked_peers(&self) -> usize {
         self.buckets.len()
+    }
+
+    /// Total number of puts denied across all peers (test/debug aid).
+    pub fn denied_count(&self) -> u64 {
+        self.denied.load(Ordering::Relaxed)
     }
 }
 
