@@ -193,6 +193,10 @@ pub struct NetworkConfig {
     pub strict_dht_validation: bool,
     /// Maximum DHT record size in bytes
     pub max_dht_record_size: usize,
+    /// Quorum applied to DHT puts on the publish path. Defaults to
+    /// [`kad::Quorum::Majority`]; at publish time it is translated into a
+    /// majority of *reachable* peers, floored at 2 (see `effective_put_quorum`).
+    pub dht_put_quorum: kad::Quorum,
     /// Bootstrap server URLs (e.g. http://127.0.0.1:8080)
     ///
     /// Peers are fetched from these servers at startup and added to Kademlia
@@ -246,6 +250,7 @@ impl Default for NetworkConfig {
             enable_dht_validation: true,
             strict_dht_validation: true,
             max_dht_record_size: 10_000,
+            dht_put_quorum: kad::Quorum::Majority,
             bootstrap_servers: vec![],
             bootstrap_server_keys: vec![],
             bootstrap_fail_open: false,
@@ -2414,11 +2419,19 @@ impl P2PNode {
         let record = kad::Record::new(key, value);
 
 
+        // Publish must not be satisfied by a single replica: translate the
+        // configured quorum into one the reachable peer set can satisfy.
+        let quorum = effective_put_quorum(
+            self.config.dht_put_quorum,
+            self.config.kad_replication_factor,
+            self.connected_peers.len(),
+        );
+
         match self
             .swarm
             .behaviour_mut()
             .kademlia
-            .put_record(record, kad::Quorum::One)
+            .put_record(record, quorum)
         {
             Ok(query_id) => {
                 // Store the response channel to send the result when the query completes
@@ -2612,6 +2625,27 @@ fn extract_peer_id(addr: &Multiaddr) -> Option<LibP2PPeerId> {
     })
 }
 
+/// Translate a configured DHT put quorum into one the network can actually
+/// satisfy. libp2p-kad 0.49 evaluates [`kad::Quorum::Majority`] against the
+/// configured replication factor (7 by default), so a literal Majority would
+/// need 4 puts and a two-node network could never publish. `Majority` is
+/// therefore re-expressed as a majority of *reachable* peers, floored at 2 so
+/// a single accepting replica can never satisfy the default.
+fn effective_put_quorum(
+    mode: kad::Quorum,
+    replication_factor: usize,
+    connected_peers: usize,
+) -> kad::Quorum {
+    match mode {
+        kad::Quorum::Majority => {
+            let reachable = replication_factor.min(connected_peers);
+            let n = (reachable / 2 + 1).max(2);
+            kad::Quorum::N(std::num::NonZeroUsize::new(n).expect("quorum floor is 2"))
+        }
+        other => other,
+    }
+}
+
 /// Type alias for stream muxer
 type StreamMuxerBox = libp2p::core::muxing::StreamMuxerBox;
 
@@ -2719,6 +2753,51 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config_large.kad_replication_factor, 20);
+    }
+
+    #[test]
+    fn test_effective_put_quorum() {
+        // Majority -> floored majority of reachable peers.
+        let majority = kad::Quorum::Majority;
+        assert!(matches!(
+            effective_put_quorum(majority, 7, 0),
+            kad::Quorum::N(n) if n.get() == 2
+        ));
+        assert!(matches!(
+            effective_put_quorum(majority, 7, 1),
+            kad::Quorum::N(n) if n.get() == 2
+        ));
+        assert!(matches!(
+            effective_put_quorum(majority, 7, 2),
+            kad::Quorum::N(n) if n.get() == 2
+        ));
+        assert!(matches!(
+            effective_put_quorum(majority, 7, 7),
+            kad::Quorum::N(n) if n.get() == 4
+        ));
+        assert!(matches!(
+            effective_put_quorum(majority, 7, 20),
+            kad::Quorum::N(n) if n.get() == 4
+        ));
+        // Pass-through modes.
+        assert!(matches!(
+            effective_put_quorum(kad::Quorum::One, 7, 3),
+            kad::Quorum::One
+        ));
+        let n3 = std::num::NonZeroUsize::new(3).expect("3 != 0");
+        assert!(matches!(
+            effective_put_quorum(kad::Quorum::N(n3), 7, 2),
+            kad::Quorum::N(n) if n.get() == 3
+        ));
+        assert!(matches!(
+            effective_put_quorum(kad::Quorum::All, 7, 2),
+            kad::Quorum::All
+        ));
+        // Default config publishes with a Majority quorum.
+        assert!(matches!(
+            NetworkConfig::default().dht_put_quorum,
+            kad::Quorum::Majority
+        ));
     }
 
     #[tokio::test]
