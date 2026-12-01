@@ -554,6 +554,25 @@ fn test_reject_malformed_or_overcap_provider_records() {
     store.add_provider(record.clone()).unwrap();
     assert_eq!(store.providers(&key).len(), 1);
 
+    // Plausible LISTEN addresses from other libp2p implementations: accepted
+    let key2 = RecordKey::new(&[8u8; 32]);
+    let peer = libp2p::PeerId::random();
+    for addr in [
+        format!("/ip4/127.0.0.1/tcp/9000/p2p/{peer}").parse::<Multiaddr>().unwrap(),
+        "/ip4/127.0.0.1/udp/9000/quic-v1".parse().unwrap(),
+        "/dns4/example.com/tcp/9000".parse().unwrap(),
+    ] {
+        store
+            .add_provider(ProviderRecord {
+                key: key2.clone(),
+                provider: libp2p::PeerId::random(),
+                expires: None,
+                addresses: vec![addr],
+            })
+            .unwrap();
+    }
+    assert_eq!(store.providers(&key2).len(), 3);
+
     // 33-byte key: rejected
     record.key = RecordKey::new(&[7u8; 33]);
     assert!(store.add_provider(record.clone()).is_err());

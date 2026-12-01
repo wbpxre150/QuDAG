@@ -80,21 +80,48 @@ fn map_validation_error(e: &ValidationError) -> StoreError {
     }
 }
 
-/// A provider address must be a dialable host/port pair: an IP or DNS host
-/// followed by a non-zero TCP port. Loopback and private ranges are allowed
-/// (tests and LAN deployments use them); unspecified addresses (0.0.0.0 / ::)
-/// and non-dialable transports (relay, unix, memory) are rejected.
+/// A provider address must be a plausible LISTEN address: a dialable host
+/// (IP or DNS name) followed by a ported transport — /tcp/<port> (with an
+/// optional /ws or /wss layer) or /udp/<port> with /quic or /quic-v1 — plus
+/// optional trailing identity / relay components (/p2p/<id>,
+/// /p2p-circuit). Loopback and private ranges are allowed (tests and LAN
+/// deployments use them); unspecified addresses (0.0.0.0 / ::), port 0, and
+/// non-dialable transports (relay, unix, memory) are rejected.
 fn is_plausible_provider_address(addr: &Multiaddr) -> bool {
-    let mut components = addr.iter();
-    match (components.next(), components.next(), components.next()) {
-        (Some(host), Some(Protocol::Tcp(port)), None) if port != 0 => match host {
-            Protocol::Ip4(ip) => !ip.is_unspecified(),
-            Protocol::Ip6(ip) => !ip.is_unspecified(),
-            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) => true,
-            _ => false,
-        },
+    let mut components = addr.iter().peekable();
+    let host_ok = match components.next() {
+        Some(Protocol::Ip4(ip)) => !ip.is_unspecified(),
+        Some(Protocol::Ip6(ip)) => !ip.is_unspecified(),
+        Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)) => true,
         _ => false,
+    };
+    if !host_ok {
+        return false;
     }
+    let over_tcp = match components.next() {
+        Some(Protocol::Tcp(port)) if port != 0 => true,
+        Some(Protocol::Udp(port)) if port != 0 => false,
+        _ => return false,
+    };
+    // Optional layered transport: ws/wss over tcp; quic/quic-v1 is required
+    // over udp (raw UDP is not a listen address).
+    if over_tcp {
+        if matches!(
+            components.peek(),
+            Some(Protocol::Ws(_)) | Some(Protocol::Wss(_))
+        ) {
+            components.next();
+        }
+    } else {
+        match components.peek() {
+            Some(Protocol::Quic) | Some(Protocol::QuicV1) => {
+                components.next();
+            }
+            _ => return false,
+        }
+    }
+    // Optional trailing identity / relay components only.
+    components.all(|c| matches!(c, Protocol::P2p(_) | Protocol::P2pCircuit))
 }
 
 impl ValidatingRecordStore {
@@ -241,16 +268,24 @@ impl RecordStore for ValidatingRecordStore {
     fn add_provider(&mut self, record: ProviderRecord) -> Result<(), StoreError> {
         // (a) DHT keys are 32-byte BLAKE3 hashes; reject anything else.
         if record.key.as_ref().len() != 32 {
+            warn!(
+                "rejecting provider record: key must be 32 bytes, got {}",
+                record.key.as_ref().len()
+            );
             return Err(StoreError::ValueTooLarge);
         }
 
-        // (b) Addresses must be non-empty and every one dialable.
-        if record
+        // (b) Addresses must be non-empty and every one plausible.
+        if record.addresses.is_empty() {
+            warn!("rejecting provider record: empty provider address list");
+            return Err(StoreError::ValueTooLarge);
+        }
+        if let Some(addr) = record
             .addresses
             .iter()
-            .any(|addr| !is_plausible_provider_address(addr))
-            || record.addresses.is_empty()
+            .find(|addr| !is_plausible_provider_address(addr))
         {
+            warn!("rejecting provider record: implausible provider address {addr}");
             return Err(StoreError::ValueTooLarge);
         }
 
@@ -259,6 +294,10 @@ impl RecordStore for ValidatingRecordStore {
         let existing = inner.providers(&record.key);
         let is_existing = existing.iter().any(|r| r.provider == record.provider);
         if !is_existing && existing.len() >= self.config.max_providers_per_key {
+            warn!(
+                "rejecting provider record: provider cap of {} exceeded for key",
+                self.config.max_providers_per_key
+            );
             return Err(StoreError::MaxProvidedKeys);
         }
         inner.add_provider(record)
