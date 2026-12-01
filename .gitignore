@@ -12,6 +12,9 @@ target/
 *.swp
 *.swo
 *~
+
+# Local agent/tool state
+.pi/
 # Dependency directories
 /node_modules/
 /vendor/    
