@@ -75,6 +75,8 @@ pub struct BootstrapFlags {
     pub relay: bool,
     /// Testnet mode for relay key generation (instant 1-byte "R" prefix)
     pub testnet: bool,
+    /// JSON-RPC server port (messenger service) threaded through the spawn
+    pub rpc_port: u16,
 }
 
 impl Default for BootstrapFlags {
@@ -86,6 +88,7 @@ impl Default for BootstrapFlags {
             relay_port: 8001,
             relay: false,
             testnet: false,
+            rpc_port: 9090,
         }
     }
 }
@@ -144,6 +147,7 @@ impl NodeManager {
             relay_port,
             relay,
             testnet,
+            rpc_port,
         } = bootstrap;
         // Check if already running
         if self.is_running().await {
@@ -170,6 +174,7 @@ impl NodeManager {
                 config.relay_port = relay_port;
                 config.relay = relay;
                 config.testnet = testnet;
+                config.rpc_port = rpc_port;
                 Ok(())
             })
             .await?;
@@ -193,6 +198,8 @@ impl NodeManager {
             .arg(port.to_string())
             .arg("--relay-port")
             .arg(relay_port.to_string())
+            .arg("--rpc-port")
+            .arg(rpc_port.to_string())
             .arg("--data-dir")
             .arg(data_dir.display().to_string());
 
@@ -318,7 +325,7 @@ impl NodeManager {
         info!("Restarting node...");
 
         // Get current configuration
-        let (port, data_dir, peers, bootstrap_servers, bootstrap_server_keys, bootstrap_fail_open, relay_port, relay, testnet) = if let Some(state) = self.state.read().await.as_ref() {
+        let (port, data_dir, peers, bootstrap_servers, bootstrap_server_keys, bootstrap_fail_open, relay_port, relay, testnet, rpc_port) = if let Some(state) = self.state.read().await.as_ref() {
             let config = self.config_manager.load_config().await?;
             (
                 Some(state.port),
@@ -330,6 +337,7 @@ impl NodeManager {
                 config.relay_port,
                 config.relay,
                 config.testnet,
+                config.rpc_port,
             )
         } else {
             return Err(anyhow!("No node is currently running"));
@@ -354,6 +362,7 @@ impl NodeManager {
                 relay_port,
                 relay,
                 testnet,
+                rpc_port,
             },
         )
         .await?;

@@ -20,6 +20,7 @@ pub mod contacts;
 pub mod crypto;
 pub mod identity;
 pub mod message;
+pub mod rpc;
 pub mod state;
 
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -38,6 +38,7 @@ pin-project = "1.1"
 libp2p = { version = "0.57", features = ["identify", "kad", "gossipsub", "ping", "relay", "dcutr", "autonat", "request-response", "dns", "tcp", "noise", "yamux", "websocket", "quic", "tls", "metrics"] }
 qudag-crypto = { version = "0.6.0", path = "../../core/crypto" }
 qudag-dag = { version = "0.6.0", path = "../../core/dag" }
+qudag-messenger = { version = "0.6.0", path = "../../core/messenger" }
 qudag-network = { version = "0.6.0", path = "../../core/network" }
 qudag-protocol = { version = "0.6.0", path = "../../core/protocol" }
 qudag-vault-core = { version = "0.6.0", path = "../../core/vault" }

@@ -36,10 +36,17 @@ pub struct NodeConfig {
     /// Testnet mode for relay key generation (instant 1-byte "R" prefix)
     #[serde(default)]
     pub testnet: bool,
+    /// JSON-RPC server port (messenger service)
+    #[serde(default = "default_rpc_port")]
+    pub rpc_port: u16,
 }
 
 fn default_relay_port() -> u16 {
     8001
+}
+
+fn default_rpc_port() -> u16 {
+    9090
 }
 
 /// Extended node configuration for CLI
@@ -94,6 +101,7 @@ impl Default for NodeConfig {
             relay_port: 8001,
             relay: false,
             testnet: false,
+            rpc_port: 9090,
         }
     }
 }

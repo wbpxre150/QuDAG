@@ -7,18 +7,28 @@
 //! enforces its ML-DSA signature before the keys are trusted.
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::str::FromStr;
 
 use libp2p::{Multiaddr, PeerId};
+use qudag_crypto::kem::PublicKey as KemPublicKey;
+use qudag_crypto::MlDsaPublicKey;
 use serde::{Deserialize, Serialize};
 
 use qudag_network::dark_resolver::{DarkAddress, DarkResolver};
-use qudag_network::{NetworkAddress, P2PDhtAdapter, P2PHandle, PeerId as NetworkPeerId};
+use qudag_network::{
+    is_relay_peerid, NetworkAddress, P2PDhtAdapter, P2PHandle, PeerId as NetworkPeerId,
+};
 
-use crate::contacts::ContactStore;
+use crate::contacts::{Contact, ContactStore};
+use crate::crypto::{EncryptedEnvelope, MessengerCrypto};
 use crate::identity::IdentityStore;
-use crate::message::MessageStore;
+use crate::message::{Message, MessageStore};
+use crate::rpc::{
+    key_fingerprint, DhtMetrics, DarkCheckResult, IdentityInfo, InboxEntry, MessengerRpc,
+    MessengerRpcError, MessengerStatus, ReadResult, SendResult,
+};
 use crate::{MessengerError, Result};
 
 /// Default TTL for identity-bound dark registrations (seconds, 24 h).
@@ -57,6 +67,20 @@ pub struct DarkStatus {
     pub addresses: Vec<NetworkAddress>,
 }
 
+/// DHT and circuit counters tracked by the messenger (surfaced by
+/// `messenger_dht_metrics` and `messenger_status`).
+#[derive(Debug, Default)]
+struct DhtCounters {
+    /// Dark domains this node has registered.
+    domains_registered: u64,
+    /// Domain of the last resolve.
+    last_resolve_domain: Option<String>,
+    /// Whether the last resolve found a signature-verified record.
+    last_resolve_found: Option<bool>,
+    /// Onion circuits built by the messenger.
+    circuits_built: u64,
+}
+
 /// Messenger orchestration state for a running node.
 pub struct MessengerState {
     /// The node's persistent identity, created by `messenger identity
@@ -70,6 +94,10 @@ pub struct MessengerState {
     p2p: Arc<P2PHandle>,
     /// The dark domain resolver backed by the P2P DHT.
     resolver: Arc<DarkResolver>,
+    /// The node's data directory (identity creation).
+    data_dir: PathBuf,
+    /// DHT/circuit counters.
+    dht_counters: Mutex<DhtCounters>,
 }
 
 impl MessengerState {
@@ -91,6 +119,8 @@ impl MessengerState {
             messages,
             p2p: p2p_handle,
             resolver,
+            data_dir: data_dir.to_path_buf(),
+            dht_counters: Mutex::new(DhtCounters::default()),
         })
     }
 
@@ -135,7 +165,8 @@ impl MessengerState {
         let addresses = self.listen_addresses().await;
         let local_peer_id = self.p2p.local_peer_id().await;
 
-        self.resolver
+        let dark = self
+            .resolver
             .register_domain_with_keys(
                 identity.signing_keypair(),
                 identity.identity().kem_public_key.clone(),
@@ -146,13 +177,27 @@ impl MessengerState {
                 Self::network_peer_id(&local_peer_id),
                 local_peer_id.to_bytes(),
             )
-            .map_err(MessengerError::Dark)
+            .map_err(MessengerError::Dark)?;
+        self.dht_counters
+            .lock()
+            .expect("dht counters poisoned")
+            .domains_registered += 1;
+        Ok(dark)
     }
 
     /// Resolve a dark domain through the DHT, enforcing the record's
     /// ML-DSA signature before any of its keys are trusted.
     pub async fn resolve(&self, domain: &str) -> Result<ResolvedRecord> {
-        let record = self.resolver.lookup_domain(domain).map_err(MessengerError::Dark)?;
+        let record = match self.resolver.lookup_domain(domain) {
+            Ok(record) => {
+                self.record_resolve(domain, true);
+                record
+            }
+            Err(e) => {
+                self.record_resolve(domain, false);
+                return Err(MessengerError::Dark(e));
+            }
+        };
         Ok(ResolvedRecord {
             domain: record.domain,
             app_peer_id: record.libp2p_peer_id,
@@ -196,6 +241,104 @@ impl MessengerState {
         self.resolver
             .remove_domain(identity.dark_address(), identity.signing_keypair())
             .map_err(MessengerError::Dark)
+    }
+
+    /// Process an onion payload delivered at the exit hop: verify the
+    /// sender's signature (contact key, else the DHT-resolved record key),
+    /// persist the encrypted message, and stamp the contact's last_seen.
+    /// Returns the message id; rejects on bad signature or wrong recipient.
+    pub async fn handle_incoming(&self, _peer_id: PeerId, payload: &[u8]) -> Result<String> {
+        let identity = self.identity().ok_or(MessengerError::NoIdentity)?;
+        let message: Message = bincode::deserialize(payload)?;
+
+        let verified = match self.contacts.get(&message.from_address).await {
+            Some(contact) => {
+                let pk = contact.get_signing_key()?;
+                MessengerCrypto::verify(&pk, &message.content, &message.signature)?
+            }
+            None => {
+                let record = self.resolve(&message.from_address).await?;
+                let pk = MlDsaPublicKey::from_bytes(&record.signing_public_key)
+                    .map_err(|e| MessengerError::Crypto(format!("invalid record signing key: {e}")))?;
+                MessengerCrypto::verify(&pk, &message.content, &message.signature)?
+            }
+        };
+        if !verified {
+            return Err(MessengerError::Crypto(format!(
+                "signature verification failed for message {} from {}",
+                message.id, message.from_address
+            )));
+        }
+
+        // Only accept messages addressed to this identity.
+        if message.to_address != identity.dark_address() {
+            return Err(MessengerError::Crypto(format!(
+                "message {} is not addressed to {} (to {})",
+                message.id, identity.dark_address(), message.to_address
+            )));
+        }
+
+        self.messages.add_inbox(message.clone()).await?;
+        // Stamp the sender contact's last_seen (unknown senders are ignored).
+        let _ = self.contacts.update_last_seen(&message.from_address).await;
+        Ok(message.id)
+    }
+
+    /// Prime `target` in the onion directory: dial each advertised address,
+    /// then poll the directory until the target appears (bounded 10 s wait).
+    /// No-op when the target is already in the directory or no addresses
+    /// are known.
+    async fn ensure_peer_in_directory(
+        &self,
+        target: &PeerId,
+        addresses: &[NetworkAddress],
+    ) -> std::result::Result<(), MessengerRpcError> {
+        let target_bytes = target.to_bytes();
+        let ids = self
+            .p2p
+            .directory_node_ids()
+            .await
+            .map_err(|e| MessengerRpcError::P2P(e.to_string()))?;
+        if ids.contains(&target_bytes) {
+            return Ok(());
+        }
+        if addresses.is_empty() {
+            return Err(MessengerRpcError::P2P(format!(
+                "target peer {target} is not in the onion directory and no addresses are known"
+            )));
+        }
+
+        for address in addresses {
+            let multiaddr = network_address_to_multiaddr(address);
+            // Non-fatal: the directory poll below is the source of truth.
+            let _ = self.p2p.add_address(*target, multiaddr.clone()).await;
+            let _ = self.p2p.dial(multiaddr).await;
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ids = self
+                .p2p
+                .directory_node_ids()
+                .await
+                .map_err(|e| MessengerRpcError::P2P(e.to_string()))?;
+            if ids.contains(&target_bytes) {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(MessengerRpcError::P2P(format!(
+                    "target peer {target} did not appear in the onion directory within 10 s"
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Record a resolve outcome in the DHT counters.
+    fn record_resolve(&self, domain: &str, found: bool) {
+        let mut counters = self.dht_counters.lock().expect("dht counters poisoned");
+        counters.last_resolve_domain = Some(domain.to_string());
+        counters.last_resolve_found = Some(found);
     }
 
     /// Lock the identity field (clones the inner `Arc` out by the caller).
@@ -246,6 +389,260 @@ fn multiaddr_to_network_address(multiaddr: &Multiaddr) -> Option<NetworkAddress>
     }
 }
 
+/// Build a `/ip4|ip6/.../tcp/...` multiaddr from a [`NetworkAddress`].
+fn network_address_to_multiaddr(address: &NetworkAddress) -> Multiaddr {
+    let mut multiaddr = Multiaddr::from(address.ip);
+    multiaddr.push(libp2p::multiaddr::Protocol::Tcp(address.port));
+    multiaddr
+}
+
+#[async_trait::async_trait]
+impl MessengerRpc for MessengerState {
+    async fn identity_info(
+        &self,
+        name: Option<String>,
+    ) -> std::result::Result<IdentityInfo, MessengerRpcError> {
+        let identity = match self.identity() {
+            Some(identity) => identity,
+            None => match name {
+                Some(name) => {
+                    let app_peer_id = self.p2p.local_peer_id().await.to_base58();
+                    let created = Arc::new(IdentityStore::load_or_create(
+                        &self.data_dir,
+                        &name,
+                        &app_peer_id,
+                    )?);
+                    *self.lock_identity() = Some(Arc::clone(&created));
+                    created
+                }
+                None => return Err(MessengerError::NoIdentity.into()),
+            },
+        };
+        Ok(IdentityInfo::from_store(&identity))
+    }
+
+    async fn status(&self) -> std::result::Result<MessengerStatus, MessengerRpcError> {
+        let identity = self.identity().map(|id| IdentityInfo::from_store(&id));
+        let peers = self.p2p.connected_peers().await;
+        let local_peer_id = self.p2p.local_peer_id().await;
+        let node_role = if is_relay_peerid(&local_peer_id) {
+            "relay"
+        } else {
+            "client"
+        };
+        let circuit_count = self
+            .dht_counters
+            .lock()
+            .expect("dht counters poisoned")
+            .circuits_built;
+        Ok(MessengerStatus {
+            identity,
+            connected_peers: peers.iter().map(|p| p.to_base58()).collect(),
+            circuit_count,
+            node_role: node_role.to_string(),
+        })
+    }
+
+    async fn send_message(
+        &self,
+        address: &str,
+        text: &str,
+    ) -> std::result::Result<SendResult, MessengerRpcError> {
+        let identity = self
+            .identity()
+            .ok_or(MessengerRpcError::Domain(MessengerError::NoIdentity))?;
+
+        // Recipient keys: contact first, else the DHT-resolved record.
+        let (recipient_kem_pk, target) = match self.contacts.get(address).await {
+            Some(contact) => {
+                let kem_pk = contact.get_kem_key()?;
+                let target = PeerId::from_str(&contact.peer_id)
+                    .map_err(|e| MessengerRpcError::Other(format!("invalid contact peer id: {e}")))?;
+                (kem_pk, target)
+            }
+            None => {
+                let record = self.resolve(address).await?;
+                let kem_pk = KemPublicKey::from_bytes(&record.kem_public_key)
+                    .map_err(|e| {
+                        MessengerRpcError::Domain(MessengerError::Crypto(format!(
+                            "invalid record KEM key: {e}"
+                        )))
+                    })?;
+                let target = PeerId::from_bytes(&record.app_peer_id)
+                    .map_err(|e| MessengerRpcError::Other(format!("invalid record peer id: {e}")))?;
+                self.ensure_peer_in_directory(&target, &record.addresses).await?;
+                (kem_pk, target)
+            }
+        };
+
+        let circuit_id = self
+            .p2p
+            .build_onion_circuit_to_peer(target, 2)
+            .await
+            .map_err(|e| MessengerRpcError::P2P(e.to_string()))?;
+
+        let envelope = MessengerCrypto::encrypt(&recipient_kem_pk, text.as_bytes())?;
+        let content = bincode::serialize(&envelope)
+            .map_err(|e| MessengerRpcError::Domain(MessengerError::Bincode(e)))?;
+        let signature = MessengerCrypto::sign(identity.signing_keypair(), &content)?;
+        let message = Message::new(
+            identity.dark_address().to_string(),
+            address.to_string(),
+            content,
+            signature,
+        );
+
+        self.p2p
+            .send_onion_payload(
+                circuit_id,
+                bincode::serialize(&message)
+                    .map_err(|e| MessengerRpcError::Domain(MessengerError::Bincode(e)))?,
+            )
+            .await
+            .map_err(|e| MessengerRpcError::P2P(e.to_string()))?;
+        self.messages.add_outbox(message.clone()).await?;
+
+        let hop_ids = self
+            .p2p
+            .circuit_hops(circuit_id)
+            .await
+            .map_err(|e| MessengerRpcError::P2P(e.to_string()))?;
+        self.dht_counters
+            .lock()
+            .expect("dht counters poisoned")
+            .circuits_built += 1;
+
+        let circuit_hops = hop_ids
+            .iter()
+            .map(|hop| {
+                PeerId::from_bytes(hop)
+                    .map(|p| p.to_base58())
+                    .unwrap_or_else(|_| hop.iter().map(|b| format!("{b:02x}")).collect())
+            })
+            .collect();
+        Ok(SendResult {
+            message_id: message.id,
+            circuit_hops,
+        })
+    }
+
+    async fn inbox(&self) -> std::result::Result<Vec<InboxEntry>, MessengerRpcError> {
+        Ok(self
+            .messages
+            .list_inbox()
+            .await
+            .into_iter()
+            .map(|m| InboxEntry {
+                id: m.id,
+                from_address: m.from_address,
+                to_address: m.to_address,
+                timestamp: m.timestamp,
+                read: m.read,
+                read_at: m.read_at,
+            })
+            .collect())
+    }
+
+    async fn read_message(&self, index: usize) -> std::result::Result<ReadResult, MessengerRpcError> {
+        let identity = self
+            .identity()
+            .ok_or(MessengerRpcError::Domain(MessengerError::NoIdentity))?;
+        let message = self
+            .messages
+            .get_inbox(index)
+            .await
+            .ok_or(MessengerRpcError::Domain(MessengerError::MessageNotFound(index)))?;
+        let envelope: EncryptedEnvelope = bincode::deserialize(&message.content)
+            .map_err(|e| MessengerRpcError::Domain(MessengerError::Bincode(e)))?;
+        let plaintext = MessengerCrypto::decrypt(&envelope, identity.kem_secret_key())?;
+        self.messages.mark_read(index).await?;
+        Ok(ReadResult {
+            id: message.id,
+            from_address: message.from_address,
+            timestamp: message.timestamp,
+            plaintext: String::from_utf8_lossy(&plaintext).into_owned(),
+        })
+    }
+
+    async fn contacts_add(
+        &self,
+        address: &str,
+        display_name: Option<String>,
+    ) -> std::result::Result<Contact, MessengerRpcError> {
+        let record = self.resolve(address).await?;
+        let peer_id = PeerId::from_bytes(&record.app_peer_id)
+            .map_err(|e| MessengerRpcError::Other(format!("invalid record peer id: {e}")))?;
+        let contact = Contact::new(
+            address.to_string(),
+            display_name.unwrap_or_else(|| address.to_string()),
+            peer_id.to_base58(),
+            record.signing_public_key,
+            record.kem_public_key,
+        );
+        self.contacts.add(contact.clone()).await?;
+        Ok(contact)
+    }
+
+    async fn contacts_remove(&self, address: &str) -> std::result::Result<(), MessengerRpcError> {
+        self.contacts.remove(address).await.map_err(MessengerRpcError::Domain)
+    }
+
+    async fn contacts_list(&self) -> std::result::Result<Vec<Contact>, MessengerRpcError> {
+        Ok(self.contacts.list().await)
+    }
+
+    async fn dht_metrics(&self) -> DhtMetrics {
+        let counters = self.dht_counters.lock().expect("dht counters poisoned");
+        DhtMetrics {
+            domains_registered: counters.domains_registered,
+            last_resolve_domain: counters.last_resolve_domain.clone(),
+            last_resolve_found: counters.last_resolve_found,
+            quorum: 2,
+        }
+    }
+
+    async fn dark_register(&self) -> std::result::Result<DarkStatus, MessengerRpcError> {
+        self.register_dark().await?;
+        self.dark_status()
+            .await
+            .ok_or(MessengerRpcError::Domain(MessengerError::NoIdentity))
+    }
+
+    async fn dark_revoke(&self) -> std::result::Result<(), MessengerRpcError> {
+        self.dark_revoke().await.map_err(MessengerRpcError::Domain)
+    }
+
+    async fn dark_check(&self, domain: &str) -> std::result::Result<DarkCheckResult, MessengerRpcError> {
+        match self.resolve(domain).await {
+            Ok(record) => Ok(DarkCheckResult {
+                domain: record.domain,
+                found: true,
+                peer_id: Some(
+                    PeerId::from_bytes(&record.app_peer_id)
+                        .map(|p| p.to_base58())
+                        .unwrap_or_default(),
+                ),
+                signing_key_fingerprint: Some(key_fingerprint(&record.signing_public_key)),
+                kem_key_length: Some(record.kem_public_key.len()),
+                expires_at: Some(record.expires_at),
+            }),
+            Err(_) => Ok(DarkCheckResult {
+                domain: domain.to_string(),
+                found: false,
+                peer_id: None,
+                signing_key_fingerprint: None,
+                kem_key_length: None,
+                expires_at: None,
+            }),
+        }
+    }
+
+    async fn dark_status(&self) -> std::result::Result<DarkStatus, MessengerRpcError> {
+        self.dark_status()
+            .await
+            .ok_or(MessengerRpcError::Domain(MessengerError::NoIdentity))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

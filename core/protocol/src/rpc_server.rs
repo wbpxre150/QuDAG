@@ -1,4 +1,5 @@
 use crate::ProtocolError;
+use qudag_messenger::rpc::MessengerRpc;
 use qudag_crypto::ml_dsa::MlDsaPublicKey;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -174,6 +175,8 @@ pub struct RpcServer {
     network_manager: Arc<RwLock<NetworkManager>>,
     /// Handle to the running node for real operations
     node_handle: Option<NodeRunnerHandle>,
+    /// Handle to the node's messenger service (None when not wired)
+    messenger_handle: Option<Arc<dyn MessengerRpc>>,
     /// Channel to send shutdown signal to the node
     node_shutdown_tx: Option<oneshot::Sender<()>>,
     auth_token: Option<String>,
@@ -445,6 +448,7 @@ impl RpcServer {
             command_tx,
             network_manager: Arc::new(RwLock::new(NetworkManager::new())),
             node_handle: None,
+            messenger_handle: None,
             node_shutdown_tx: None,
             auth_token: std::env::var("RPC_AUTH_TOKEN").ok(),
             rate_limiter: Arc::new(Mutex::new(RateLimiter::new(60))), // 60 requests per minute
@@ -470,6 +474,7 @@ impl RpcServer {
             command_tx,
             network_manager: Arc::new(RwLock::new(NetworkManager::new())),
             node_handle: None,
+            messenger_handle: None,
             node_shutdown_tx: None,
             auth_token: std::env::var("RPC_AUTH_TOKEN").ok(),
             rate_limiter: Arc::new(Mutex::new(RateLimiter::new(60))),
@@ -496,6 +501,7 @@ impl RpcServer {
             command_tx,
             network_manager: Arc::new(RwLock::new(NetworkManager::new())),
             node_handle: None,
+            messenger_handle: None,
             node_shutdown_tx: None,
             auth_token: Some(auth_token),
             rate_limiter: Arc::new(Mutex::new(RateLimiter::new(60))),
@@ -511,6 +517,11 @@ impl RpcServer {
         self.node_handle = Some(handle.clone());
         let mut manager = self.network_manager.write().await;
         manager.set_node_handle(handle);
+    }
+
+    /// Set the messenger handle for the `messenger_*` RPC methods
+    pub fn set_messenger_handle(&mut self, handle: Arc<dyn MessengerRpc>) {
+        self.messenger_handle = Some(handle);
     }
 
     /// Set the shutdown channel for stopping the node
@@ -537,6 +548,7 @@ impl RpcServer {
         let auth_keys = Arc::clone(&self.auth_keys);
         let rate_limiter = Arc::clone(&self.rate_limiter);
         let transport = self.transport.clone();
+        let messenger_handle = self.messenger_handle.clone();
 
         tokio::spawn(async move {
             match transport {
@@ -565,6 +577,7 @@ impl RpcServer {
                                 let auth_token = auth_token.clone();
                                 let auth_keys = Arc::clone(&auth_keys);
                                 let rate_limiter = Arc::clone(&rate_limiter);
+                                let messenger_handle = messenger_handle.clone();
                                 let client_ip = addr.ip().to_string();
 
                                 tokio::spawn(async move {
@@ -578,7 +591,12 @@ impl RpcServer {
                                     }
 
                                     if let Err(e) = handle_tcp_connection(
-                                        stream, command_tx, network_manager, auth_token, auth_keys
+                                        stream,
+                                        command_tx,
+                                        network_manager,
+                                        auth_token,
+                                        auth_keys,
+                                        messenger_handle
                                     ).await {
                                         error!("Error handling RPC connection: {}", e);
                                     }
@@ -623,10 +641,16 @@ impl RpcServer {
                                 // let dag = dag.clone();
                                 let auth_token = auth_token.clone();
                                 let auth_keys = Arc::clone(&auth_keys);
+                                let messenger_handle = messenger_handle.clone();
 
                                 tokio::spawn(async move {
                                     if let Err(e) = handle_unix_connection(
-                                        stream, command_tx, network_manager, auth_token, auth_keys
+                                        stream,
+                                        command_tx,
+                                        network_manager,
+                                        auth_token,
+                                        auth_keys,
+                                        messenger_handle
                                     ).await {
                                         error!("Error handling RPC connection: {}", e);
                                     }
@@ -661,6 +685,7 @@ async fn handle_tcp_connection(
     network_manager: Arc<RwLock<NetworkManager>>,
     auth_token: Option<String>,
     auth_keys: Arc<RwLock<HashMap<String, MlDsaPublicKey>>>,
+    messenger_handle: Option<Arc<dyn MessengerRpc>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Read request with timeout
     let request_len = timeout(Duration::from_secs(30), ReadU32Ext::read_u32(&mut stream))
@@ -676,8 +701,15 @@ async fn handle_tcp_connection(
 
     let request: RpcRequest = serde_json::from_slice(&request_data)?;
 
-    let response =
-        handle_request(request, command_tx, network_manager, auth_token, auth_keys).await;
+    let response = handle_request(
+        request,
+        command_tx,
+        network_manager,
+        auth_token,
+        auth_keys,
+        messenger_handle,
+    )
+    .await;
 
     let response_data = serde_json::to_vec(&response)?;
     stream
@@ -697,6 +729,7 @@ async fn handle_unix_connection(
     network_manager: Arc<RwLock<NetworkManager>>,
     auth_token: Option<String>,
     auth_keys: Arc<RwLock<HashMap<String, MlDsaPublicKey>>>,
+    messenger_handle: Option<Arc<dyn MessengerRpc>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let request_len = timeout(Duration::from_secs(30), ReadU32Ext::read_u32(&mut stream))
         .await??
@@ -711,8 +744,15 @@ async fn handle_unix_connection(
 
     let request: RpcRequest = serde_json::from_slice(&request_data)?;
 
-    let response =
-        handle_request(request, command_tx, network_manager, auth_token, auth_keys).await;
+    let response = handle_request(
+        request,
+        command_tx,
+        network_manager,
+        auth_token,
+        auth_keys,
+        messenger_handle,
+    )
+    .await;
 
     let response_data = serde_json::to_vec(&response)?;
     stream
@@ -769,6 +809,7 @@ async fn handle_request(
     network_manager: Arc<RwLock<NetworkManager>>,
     auth_token: Option<String>,
     auth_keys: Arc<RwLock<HashMap<String, MlDsaPublicKey>>>,
+    messenger_handle: Option<Arc<dyn MessengerRpc>>,
 ) -> RpcResponse {
     // Authenticate request if auth is enabled
     if !authenticate_request(&request, &auth_token, &auth_keys).await {
@@ -1110,6 +1151,168 @@ async fn handle_request(
                 error: None,
             }
         }
+        "messenger_identity" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            let name = request
+                .params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            match handle.identity_info(name).await {
+                Ok(info) => rpc_ok(request.id, serde_json::to_value(info).unwrap()),
+                Err(e) => rpc_error(request.id, -32000, e.to_string()),
+            }
+        }
+        "messenger_status" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            match handle.status().await {
+                Ok(status) => rpc_ok(request.id, serde_json::to_value(status).unwrap()),
+                Err(e) => rpc_error(request.id, -32000, e.to_string()),
+            }
+        }
+        "messenger_send" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            let address = match request.params.get("address").and_then(|v| v.as_str()) {
+                Some(address) => address.to_string(),
+                None => return rpc_error(request.id, -32602, "Invalid params: address required"),
+            };
+            let text = match request.params.get("text").and_then(|v| v.as_str()) {
+                Some(text) => text.to_string(),
+                None => return rpc_error(request.id, -32602, "Invalid params: text required"),
+            };
+            match handle.send_message(&address, &text).await {
+                Ok(result) => rpc_ok(request.id, serde_json::to_value(result).unwrap()),
+                Err(e) => rpc_error(request.id, -32000, e.to_string()),
+            }
+        }
+        "messenger_inbox" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            match handle.inbox().await {
+                Ok(entries) => rpc_ok(request.id, serde_json::to_value(entries).unwrap()),
+                Err(e) => rpc_error(request.id, -32000, e.to_string()),
+            }
+        }
+        "messenger_read" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            let index = match request.params.get("index").and_then(|v| v.as_u64()) {
+                Some(index) => index as usize,
+                None => return rpc_error(request.id, -32602, "Invalid params: index required"),
+            };
+            match handle.read_message(index).await {
+                Ok(result) => rpc_ok(request.id, serde_json::to_value(result).unwrap()),
+                Err(e) => rpc_error(request.id, -32000, e.to_string()),
+            }
+        }
+        "messenger_contacts_add" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            let address = match request.params.get("address").and_then(|v| v.as_str()) {
+                Some(address) => address.to_string(),
+                None => return rpc_error(request.id, -32602, "Invalid params: address required"),
+            };
+            let display_name = request
+                .params
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            match handle.contacts_add(&address, display_name).await {
+                Ok(contact) => rpc_ok(request.id, serde_json::to_value(contact).unwrap()),
+                Err(e) => rpc_error(request.id, -32000, e.to_string()),
+            }
+        }
+        "messenger_contacts_remove" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            let address = match request.params.get("address").and_then(|v| v.as_str()) {
+                Some(address) => address.to_string(),
+                None => return rpc_error(request.id, -32602, "Invalid params: address required"),
+            };
+            match handle.contacts_remove(&address).await {
+                Ok(()) => rpc_ok(request.id, serde_json::json!({"status": "success"})),
+                Err(e) => rpc_error(request.id, -32000, e.to_string()),
+            }
+        }
+        "messenger_contacts_list" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            match handle.contacts_list().await {
+                Ok(contacts) => rpc_ok(request.id, serde_json::to_value(contacts).unwrap()),
+                Err(e) => rpc_error(request.id, -32000, e.to_string()),
+            }
+        }
+        "messenger_dht_metrics" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            let metrics = handle.dht_metrics().await;
+            rpc_ok(request.id, serde_json::to_value(metrics).unwrap())
+        }
+        "messenger_dark_register" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            match handle.dark_register().await {
+                Ok(status) => rpc_ok(request.id, serde_json::to_value(status).unwrap()),
+                Err(e) => rpc_error(request.id, -32000, e.to_string()),
+            }
+        }
+        "messenger_dark_revoke" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            match handle.dark_revoke().await {
+                Ok(()) => rpc_ok(request.id, serde_json::json!({"status": "success"})),
+                Err(e) => rpc_error(request.id, -32000, e.to_string()),
+            }
+        }
+        "messenger_dark_check" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            let domain = match request.params.get("domain").and_then(|v| v.as_str()) {
+                Some(domain) => domain.to_string(),
+                None => return rpc_error(request.id, -32602, "Invalid params: domain required"),
+            };
+            match handle.dark_check(&domain).await {
+                Ok(result) => rpc_ok(request.id, serde_json::to_value(result).unwrap()),
+                Err(e) => rpc_error(request.id, -32000, e.to_string()),
+            }
+        }
+        "messenger_dark_status" => {
+            let handle = match &messenger_handle {
+                Some(handle) => handle,
+                None => return messenger_not_available(request.id),
+            };
+            match handle.dark_status().await {
+                Ok(status) => rpc_ok(request.id, serde_json::to_value(status).unwrap()),
+                Err(e) => rpc_error(request.id, -32000, e.to_string()),
+            }
+        }
         _ => RpcResponse {
             id: request.id,
             result: None,
@@ -1119,6 +1322,33 @@ async fn handle_request(
                 data: None,
             }),
         },
+    }
+}
+
+/// Response for a `messenger_*` call when no messenger handle is wired.
+fn messenger_not_available(id: Uuid) -> RpcResponse {
+    rpc_error(id, -32601, "messenger not available")
+}
+
+/// A successful RPC response carrying a JSON value.
+fn rpc_ok(id: Uuid, value: serde_json::Value) -> RpcResponse {
+    RpcResponse {
+        id,
+        result: Some(value),
+        error: None,
+    }
+}
+
+/// An RPC error response.
+fn rpc_error(id: Uuid, code: i32, message: impl Into<String>) -> RpcResponse {
+    RpcResponse {
+        id,
+        result: None,
+        error: Some(RpcError {
+            code,
+            message: message.into(),
+            data: None,
+        }),
     }
 }
 
@@ -1347,5 +1577,406 @@ mod tests {
         assert_eq!(method_not_found.code, -32601);
         assert_eq!(invalid_params.code, -32602);
         assert_eq!(auth_required.code, -32001);
+    }
+}
+
+#[cfg(test)]
+mod messenger_rpc_tests {
+    use super::*;
+    use qudag_messenger::rpc::{
+        DhtMetrics, DarkCheckResult, IdentityInfo, InboxEntry, MessengerRpc, MessengerRpcError,
+        MessengerStatus, ReadResult, SendResult,
+    };
+    use qudag_messenger::{Contact, DarkStatus};
+
+    /// A stub messenger service for exercising the dispatch arms.
+    struct StubMessenger;
+
+    fn stub_contact() -> Contact {
+        Contact::new(
+            "bob.dark".to_string(),
+            "Bob".to_string(),
+            "16Uiu2Hps".to_string(),
+            vec![1; 1952],
+            vec![2; 1184],
+        )
+    }
+
+    #[async_trait::async_trait]
+    impl MessengerRpc for StubMessenger {
+        async fn identity_info(
+            &self,
+            name: Option<String>,
+        ) -> std::result::Result<IdentityInfo, MessengerRpcError> {
+            Ok(IdentityInfo {
+                dark_address: name.map(|n| format!("{n}.dark")).unwrap_or_else(|| "stub.dark".into()),
+                app_peer_id: "16Uiu2HpsStub".to_string(),
+                signing_key_fingerprint: "0102030405060708090a0b0c0d0e0f10".to_string(),
+                kem_key_length: 1184,
+                node_role: "client".to_string(),
+            })
+        }
+
+        async fn status(&self) -> std::result::Result<MessengerStatus, MessengerRpcError> {
+            Ok(MessengerStatus {
+                identity: None,
+                connected_peers: vec!["16Uiu2HpsPeer".to_string()],
+                circuit_count: 3,
+                node_role: "client".to_string(),
+            })
+        }
+
+        async fn send_message(
+            &self,
+            address: &str,
+            _text: &str,
+        ) -> std::result::Result<SendResult, MessengerRpcError> {
+            if address == "unregistered-zzz.dark" {
+                return Err(MessengerRpcError::Domain(
+                    qudag_messenger::MessengerError::ContactNotFound(address.to_string()),
+                ));
+            }
+            Ok(SendResult {
+                message_id: "msg-1".to_string(),
+                circuit_hops: vec!["hop-intermediate".to_string(), "hop-exit".to_string()],
+            })
+        }
+
+        async fn inbox(&self) -> std::result::Result<Vec<InboxEntry>, MessengerRpcError> {
+            Ok(vec![InboxEntry {
+                id: "msg-inbox-1".to_string(),
+                from_address: "alice.dark".to_string(),
+                to_address: "bob.dark".to_string(),
+                timestamp: 123,
+                read: false,
+                read_at: None,
+            }])
+        }
+
+        async fn read_message(
+            &self,
+            index: usize,
+        ) -> std::result::Result<ReadResult, MessengerRpcError> {
+            if index != 1 {
+                return Err(MessengerRpcError::Domain(
+                    qudag_messenger::MessengerError::MessageNotFound(index),
+                ));
+            }
+            Ok(ReadResult {
+                id: "msg-inbox-1".to_string(),
+                from_address: "alice.dark".to_string(),
+                timestamp: 123,
+                plaintext: "hello from A".to_string(),
+            })
+        }
+
+        async fn contacts_add(
+            &self,
+            address: &str,
+            _display_name: Option<String>,
+        ) -> std::result::Result<Contact, MessengerRpcError> {
+            if address == "unregistered-zzz.dark" {
+                return Err(MessengerRpcError::Domain(
+                    qudag_messenger::MessengerError::ContactNotFound(address.to_string()),
+                ));
+            }
+            Ok(stub_contact())
+        }
+
+        async fn contacts_remove(
+            &self,
+            _address: &str,
+        ) -> std::result::Result<(), MessengerRpcError> {
+            Ok(())
+        }
+
+        async fn contacts_list(&self) -> std::result::Result<Vec<Contact>, MessengerRpcError> {
+            Ok(vec![stub_contact()])
+        }
+
+        async fn dht_metrics(&self) -> DhtMetrics {
+            DhtMetrics {
+                domains_registered: 1,
+                last_resolve_domain: Some("bob.dark".to_string()),
+                last_resolve_found: Some(true),
+                quorum: 2,
+            }
+        }
+
+        async fn dark_register(&self) -> std::result::Result<DarkStatus, MessengerRpcError> {
+            Ok(DarkStatus {
+                domain: "stub.dark".to_string(),
+                registered: true,
+                expires_at: None,
+                addresses: vec![],
+            })
+        }
+
+        async fn dark_revoke(&self) -> std::result::Result<(), MessengerRpcError> {
+            Ok(())
+        }
+
+        async fn dark_check(
+            &self,
+            domain: &str,
+        ) -> std::result::Result<DarkCheckResult, MessengerRpcError> {
+            Ok(DarkCheckResult {
+                domain: domain.to_string(),
+                found: domain != "missing.dark",
+                peer_id: Some("16Uiu2HpsStub".to_string()),
+                signing_key_fingerprint: Some("ab".to_string()),
+                kem_key_length: Some(1184),
+                expires_at: None,
+            })
+        }
+
+        async fn dark_status(&self) -> std::result::Result<DarkStatus, MessengerRpcError> {
+            Ok(DarkStatus {
+                domain: "stub.dark".to_string(),
+                registered: false,
+                expires_at: None,
+                addresses: vec![],
+            })
+        }
+    }
+
+    type CommandTx = mpsc::Sender<(
+        RpcCommand,
+        tokio::sync::oneshot::Sender<serde_json::Value>,
+    )>;
+
+    fn setup() -> (CommandTx, Arc<RwLock<NetworkManager>>) {
+        let (tx, _rx) = mpsc::channel(16);
+        (
+            tx,
+            Arc::new(RwLock::new(NetworkManager::new())),
+        )
+    }
+
+    fn request(method: &str, params: serde_json::Value) -> RpcRequest {
+        RpcRequest {
+            id: Uuid::new_v4(),
+            method: method.to_string(),
+            params,
+        }
+    }
+
+    #[tokio::test]
+    async fn messenger_identity_roundtrip() {
+        let (command_tx, network_manager) = setup();
+        let handle: Arc<dyn MessengerRpc> = Arc::new(StubMessenger);
+        let response = handle_request(
+            request("messenger_identity", serde_json::json!({ "name": "alice" })),
+            command_tx,
+            network_manager,
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(handle),
+        )
+        .await;
+        assert!(response.error.is_none());
+        let result = response.result.unwrap();
+        assert_eq!(result["dark_address"], "alice.dark");
+        assert_eq!(result["kem_key_length"], 1184);
+    }
+
+    #[tokio::test]
+    async fn messenger_send_roundtrip() {
+        let (command_tx, network_manager) = setup();
+        let handle: Arc<dyn MessengerRpc> = Arc::new(StubMessenger);
+        let response = handle_request(
+            request(
+                "messenger_send",
+                serde_json::json!({ "address": "bob.dark", "text": "hello" }),
+            ),
+            command_tx,
+            network_manager,
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(handle),
+        )
+        .await;
+        assert!(response.error.is_none());
+        let result = response.result.unwrap();
+        assert_eq!(result["message_id"], "msg-1");
+        assert_eq!(result["circuit_hops"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn messenger_send_missing_params() {
+        let (command_tx, network_manager) = setup();
+        let handle: Arc<dyn MessengerRpc> = Arc::new(StubMessenger);
+        let response = handle_request(
+            request("messenger_send", serde_json::json!({})),
+            command_tx,
+            network_manager,
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(handle),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, -32602);
+    }
+
+    #[tokio::test]
+    async fn messenger_inbox_and_read_roundtrip() {
+        let (command_tx, network_manager) = setup();
+        let handle: Arc<dyn MessengerRpc> = Arc::new(StubMessenger);
+        let response = handle_request(
+            request("messenger_inbox", serde_json::Value::Null),
+            command_tx.clone(),
+            network_manager.clone(),
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(handle.clone()),
+        )
+        .await;
+        assert!(response.error.is_none());
+        assert_eq!(response.result.unwrap()[0]["from_address"], "alice.dark");
+
+        let response = handle_request(
+            request("messenger_read", serde_json::json!({ "index": 1 })),
+            command_tx,
+            network_manager,
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(handle),
+        )
+        .await;
+        assert!(response.error.is_none());
+        assert_eq!(response.result.unwrap()["plaintext"], "hello from A");
+    }
+
+    #[tokio::test]
+    async fn messenger_read_out_of_range() {
+        let (command_tx, network_manager) = setup();
+        let handle: Arc<dyn MessengerRpc> = Arc::new(StubMessenger);
+        let response = handle_request(
+            request("messenger_read", serde_json::json!({ "index": 99 })),
+            command_tx,
+            network_manager,
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(handle),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, -32000);
+        assert!(error.message.contains("message not found"));
+    }
+
+    #[tokio::test]
+    async fn messenger_contacts_roundtrip() {
+        let (command_tx, network_manager) = setup();
+        let handle: Arc<dyn MessengerRpc> = Arc::new(StubMessenger);
+        let response = handle_request(
+            request(
+                "messenger_contacts_add",
+                serde_json::json!({ "address": "bob.dark", "display_name": "Bob" }),
+            ),
+            command_tx.clone(),
+            network_manager.clone(),
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(handle.clone()),
+        )
+        .await;
+        assert!(response.error.is_none());
+        assert_eq!(response.result.unwrap()["dark_address"], "bob.dark");
+
+        let response = handle_request(
+            request("messenger_contacts_list", serde_json::Value::Null),
+            command_tx.clone(),
+            network_manager.clone(),
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(handle.clone()),
+        )
+        .await;
+        assert!(response.error.is_none());
+        assert_eq!(response.result.unwrap().as_array().unwrap().len(), 1);
+
+        let response = handle_request(
+            request(
+                "messenger_contacts_remove",
+                serde_json::json!({ "address": "bob.dark" }),
+            ),
+            command_tx,
+            network_manager,
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(handle),
+        )
+        .await;
+        assert!(response.error.is_none());
+        assert_eq!(response.result.unwrap()["status"], "success");
+    }
+
+    #[tokio::test]
+    async fn messenger_unknown_domain_is_error() {
+        let (command_tx, network_manager) = setup();
+        let handle: Arc<dyn MessengerRpc> = Arc::new(StubMessenger);
+        let response = handle_request(
+            request(
+                "messenger_contacts_add",
+                serde_json::json!({ "address": "unregistered-zzz.dark" }),
+            ),
+            command_tx,
+            network_manager,
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(handle),
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, -32000);
+        assert!(error.message.contains("unregistered-zzz.dark"));
+    }
+
+    #[tokio::test]
+    async fn messenger_missing_handle_is_not_found() {
+        let (command_tx, network_manager) = setup();
+        let response = handle_request(
+            request("messenger_identity", serde_json::json!({ "name": "alice" })),
+            command_tx,
+            network_manager,
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            None,
+        )
+        .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, -32601);
+        assert_eq!(error.message, "messenger not available");
+    }
+
+    #[tokio::test]
+    async fn messenger_dht_metrics_and_status_roundtrip() {
+        let (command_tx, network_manager) = setup();
+        let handle: Arc<dyn MessengerRpc> = Arc::new(StubMessenger);
+        let response = handle_request(
+            request("messenger_dht_metrics", serde_json::Value::Null),
+            command_tx.clone(),
+            network_manager.clone(),
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(handle.clone()),
+        )
+        .await;
+        assert!(response.error.is_none());
+        assert_eq!(response.result.unwrap()["quorum"], 2);
+
+        let response = handle_request(
+            request("messenger_status", serde_json::Value::Null),
+            command_tx,
+            network_manager,
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(handle),
+        )
+        .await;
+        assert!(response.error.is_none());
+        assert_eq!(response.result.unwrap()["circuit_count"], 3);
     }
 }

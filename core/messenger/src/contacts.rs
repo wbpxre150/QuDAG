@@ -139,6 +139,16 @@ impl ContactStore {
     pub async fn list(&self) -> Vec<Contact> {
         self.contacts.read().await.values().cloned().collect()
     }
+
+    /// Stamp the contact as just seen; fails if it is unknown.
+    pub async fn update_last_seen(&self, dark_address: &str) -> Result<()> {
+        let mut contacts = self.contacts.write().await;
+        let contact = contacts
+            .get_mut(dark_address)
+            .ok_or_else(|| MessengerError::ContactNotFound(dark_address.to_string()))?;
+        contact.update_last_seen();
+        self.save(&contacts)
+    }
 }
 
 #[cfg(test)]

@@ -41,6 +41,7 @@ rocksdb = { version = "0.22", optional = true }
 # Inter-crate dependencies
 qudag-crypto = { version = "0.6.0", path = "../crypto" }
 qudag-dag = { version = "0.6.0", path = "../dag" }
+qudag-messenger = { version = "0.6.0", path = "../messenger" }
 qudag-network = { version = "0.6.0", path = "../network" }
 
 [features]

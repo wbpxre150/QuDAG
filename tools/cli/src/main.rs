@@ -1,15 +1,18 @@
 use clap::{Parser, Subcommand};
 use qudag_crypto::fingerprint::Fingerprint;
 use qudag_dag::Dag;
+use qudag_messenger::rpc::MessengerRpc;
+use qudag_messenger::MessengerState;
 use qudag_network::dark_resolver::{DarkResolver, DarkResolverError};
 use qudag_network::types::NetworkAddress;
 use qudag_network::{NodeRole, P2PNode, P2PDhtAdapter};
+use qudag_protocol::rpc_server::{RpcCommand, RpcServer};
 use rand::{thread_rng, Rng};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::signal;
 use tokio::sync::RwLock;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::fmt::format::FmtSpan;
 
 // Import the CLI module for peer management
@@ -36,6 +39,8 @@ pub struct NodeConfig {
     pub relay: bool,
     /// Testnet mode for relay key generation (instant 1-byte "R" prefix)
     pub testnet: bool,
+    /// JSON-RPC server port (messenger service)
+    pub rpc_port: u16,
 }
 
 /// Parse a pinned bootstrap-server key (hex or base64).
@@ -115,6 +120,10 @@ enum Commands {
         /// Testnet mode for relay key generation (instant 1-byte "R" prefix)
         #[arg(long = "testnet")]
         testnet: bool,
+
+        /// JSON-RPC server port (messenger service)
+        #[arg(long = "rpc-port", default_value = "9090")]
+        rpc_port: u16,
     },
 
     /// Stop a running node
@@ -191,6 +200,10 @@ enum Commands {
         /// Testnet mode for relay key generation (instant 1-byte "R" prefix)
         #[arg(long = "testnet")]
         testnet: bool,
+
+        /// JSON-RPC server port (messenger service)
+        #[arg(long = "rpc-port", default_value = "9090")]
+        rpc_port: u16,
     },
 
     /// Get node status
@@ -792,6 +805,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             background,
             relay,
             testnet,
+            rpc_port,
         } => {
             // Set log level
             std::env::set_var("RUST_LOG", &log_level);
@@ -819,6 +833,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             relay_port,
                             relay,
                             testnet,
+                            rpc_port,
                         },
                     )
                     .await?;
@@ -843,6 +858,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     advertise_host,
                     relay,
                     testnet,
+                    rpc_port,
                 };
 
                 // Start the real node
@@ -922,6 +938,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             advertise_host,
             relay,
             testnet,
+            rpc_port,
         } => {
             // This is the actual node process that runs
             info!("Running QuDAG node process on port {}", port);
@@ -938,6 +955,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 advertise_host,
                 relay,
                 testnet,
+                rpc_port,
             };
 
             // Start the real node runner
@@ -2161,6 +2179,13 @@ advertise_host: node_config.advertise_host,
         P2PDhtAdapter::new(p2p_handle.clone()),
     ))));
 
+    // Messenger service: identity, contacts, inbox, and onion message routing
+    let messenger = Arc::new(
+        MessengerState::new(p2p_handle.clone(), &node_config.data_dir.join("messenger"))
+            .await
+            .map_err(|e| format!("Failed to create messenger state: {}", e))?,
+    );
+
     println!("✓ QuDAG node started successfully");
     println!("  P2P networking: Active");
     println!("  DAG consensus: Active");
@@ -2189,6 +2214,36 @@ advertise_host: node_config.advertise_host,
             Err(e) => {
                 error!("Error setting up signal handler: {}", e);
             }
+        }
+    });
+
+    // Start the JSON-RPC server exposing the messenger service
+    let (mut rpc_server, mut rpc_command_rx) = RpcServer::new_tcp(node_config.rpc_port);
+    rpc_server.set_messenger_handle(messenger.clone() as Arc<dyn MessengerRpc>);
+    if let Err(e) = rpc_server.start().await {
+        warn!("Failed to start RPC server on port {}: {}", node_config.rpc_port, e);
+    } else {
+        info!("RPC server listening on 127.0.0.1:{}", node_config.rpc_port);
+        println!("  RPC Port: {} (messenger service)", node_config.rpc_port);
+    }
+
+    // Drain RPC command responses (stop/status) so callers do not hang
+    let rpc_shutdown_signal = Arc::clone(&shutdown_signal);
+    let rpc_network_port = node_config.network_port;
+    tokio::spawn(async move {
+        while let Some((command, reply)) = rpc_command_rx.recv().await {
+            let response = match command {
+                RpcCommand::GetStatus => serde_json::json!({
+                    "status": "running",
+                    "port": rpc_network_port,
+                }),
+                RpcCommand::Stop => {
+                    *rpc_shutdown_signal.write().await = true;
+                    serde_json::json!({"status": "stopping"})
+                }
+                _ => serde_json::json!({"error": "command not supported by node runner"}),
+            };
+            let _ = reply.send(response);
         }
     });
 
@@ -2251,6 +2306,17 @@ advertise_host: node_config.advertise_host,
                     }
                     qudag_network::P2PEvent::PeerDisconnected(peer_id) => {
                         info!("Peer disconnected: {}", peer_id);
+                    }
+                    qudag_network::P2PEvent::OnionMessageDelivered { peer_id, payload } => {
+                        match messenger.handle_incoming(peer_id, &payload).await {
+                            Ok(id) => {
+                                info!("Messenger: onion message {} delivered from {}", id, peer_id)
+                            }
+                            Err(e) => warn!(
+                                "Messenger: failed to handle onion message from {}: {}",
+                                peer_id, e
+                            ),
+                        }
                     }
                     _ => {
                         info!("Other P2P event received");
