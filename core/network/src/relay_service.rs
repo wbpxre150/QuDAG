@@ -122,6 +122,7 @@ fn load_or_create_keypair(
     data_dir: &Path,
     file_name: &str,
     kind: &str,
+    generator: impl Fn() -> Keypair,
 ) -> Result<Keypair, Box<dyn Error>> {
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(file_name);
@@ -145,7 +146,7 @@ fn load_or_create_keypair(
         }
     }
 
-    let keypair = identity::Keypair::generate_ed25519();
+    let keypair = generator();
     let bytes = Zeroizing::new(keypair.to_protobuf_encoding()?);
 
     // Atomic create-if-absent with mode 0600 from creation: write a uniquely
@@ -241,14 +242,36 @@ fn load_or_create_keypair(
 /// start. See [`load_or_create_keypair`] for the atomicity and fail-closed
 /// guarantees.
 pub fn load_or_create_relay_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn Error>> {
-    load_or_create_keypair(data_dir, "relay_keypair.bin", "relay")
+    load_or_create_keypair(
+        data_dir,
+        "relay_keypair.bin",
+        "relay",
+        identity::Keypair::generate_ed25519,
+    )
 }
 
 /// Load the persisted node P2P keypair, creating and persisting it on first
 /// start. The file lives at `<data-dir>/node_keypair.bin`; see
 /// [`load_or_create_keypair`] for the atomicity and fail-closed guarantees.
 pub fn load_or_create_node_keypair(data_dir: &Path) -> Result<Keypair, Box<dyn Error>> {
-    load_or_create_keypair(data_dir, "node_keypair.bin", "node")
+    load_or_create_keypair(
+        data_dir,
+        "node_keypair.bin",
+        "node",
+        identity::Keypair::generate_ed25519,
+    )
+}
+
+/// Load the persisted node P2P keypair, creating and persisting it on first
+/// start with `generator` instead of a plain random keypair (e.g. the
+/// relay-role vanity keypairs from [`crate::node_role`]). The file lives at
+/// `<data-dir>/node_keypair.bin`; see [`load_or_create_keypair`] for the
+/// atomicity and fail-closed guarantees.
+pub fn load_or_create_node_keypair_with(
+    data_dir: &Path,
+    generator: impl Fn() -> Keypair,
+) -> Result<Keypair, Box<dyn Error>> {
+    load_or_create_keypair(data_dir, "node_keypair.bin", "node", generator)
 }
 
 /// Shared, observable state of the relay swarm (filled in by the event loop).

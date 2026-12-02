@@ -24,6 +24,8 @@ use libp2p::{
 };
 use void;
 
+use crate::node_role::NodeRole;
+
 /// Combined network behaviour event
 #[derive(Debug)]
 pub enum NetworkBehaviourEvent {
@@ -237,6 +239,13 @@ pub struct NetworkConfig {
     /// Defaults to 30. The flood is bounded; records from over-budget peers
     /// are logged and not worth keeping against the store.
     pub max_inbound_puts_per_minute: u32,
+    /// Node role: client (regular identity) or relay (vanity-prefixed
+    /// PeerID identity). Defaults to [`NodeRole::Client`].
+    pub node_role: NodeRole,
+    /// Testnet mode for relay key generation: use the 1-byte "R" prefix
+    /// instead of the 2-byte "RL" prefix (instant vs ~10-15 s). Only
+    /// meaningful when `node_role` is [`NodeRole::Relay`].
+    pub testnet: bool,
 }
 
 impl Default for NetworkConfig {
@@ -272,6 +281,8 @@ impl Default for NetworkConfig {
             relay_state: None,
             data_dir: None,
             max_inbound_puts_per_minute: 30,
+            node_role: NodeRole::default(),
+            testnet: false,
         }
     }
 }
@@ -913,9 +924,24 @@ impl P2PNode {
         // data dir is configured (same discipline as the relay keypair, so
         // the PeerId is stable across restarts), ephemeral otherwise (e.g.
         // the attach-mode client behind `address register`/`resolve`).
-        let local_key = match &config.data_dir {
-            Some(dir) => crate::relay_service::load_or_create_node_keypair(dir)?,
-            None => identity::Keypair::generate_ed25519(),
+        // Relay nodes generate a vanity-prefixed keypair on first start
+        // ("RL" in production, "R" on testnet); the prefix is persisted
+        // with the key and stable across restarts.
+        let local_key = if config.node_role.is_relay() {
+            let generator = if config.testnet {
+                crate::node_role::generate_testnet_relay_keypair
+            } else {
+                crate::node_role::generate_relay_keypair
+            };
+            match &config.data_dir {
+                Some(dir) => crate::relay_service::load_or_create_node_keypair_with(dir, generator)?,
+                None => generator(),
+            }
+        } else {
+            match &config.data_dir {
+                Some(dir) => crate::relay_service::load_or_create_node_keypair(dir)?,
+                None => identity::Keypair::generate_ed25519(),
+            }
         };
         let local_peer_id = LibP2PPeerId::from(local_key.public());
 

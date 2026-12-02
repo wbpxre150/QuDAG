@@ -71,6 +71,10 @@ pub struct BootstrapFlags {
     pub fail_open: bool,
     /// Relay-service listen port threaded through the background daemon spawn
     pub relay_port: u16,
+    /// Run as a relay node (stable vanity-prefixed PeerID)
+    pub relay: bool,
+    /// Testnet mode for relay key generation (instant 1-byte "R" prefix)
+    pub testnet: bool,
 }
 
 impl Default for BootstrapFlags {
@@ -80,6 +84,8 @@ impl Default for BootstrapFlags {
             keys: Vec::new(),
             fail_open: false,
             relay_port: 8001,
+            relay: false,
+            testnet: false,
         }
     }
 }
@@ -136,6 +142,8 @@ impl NodeManager {
             keys: bootstrap_server_keys,
             fail_open: bootstrap_fail_open,
             relay_port,
+            relay,
+            testnet,
         } = bootstrap;
         // Check if already running
         if self.is_running().await {
@@ -160,6 +168,8 @@ impl NodeManager {
                 config.bootstrap_server_keys = bootstrap_server_keys.clone();
                 config.bootstrap_fail_open = bootstrap_fail_open;
                 config.relay_port = relay_port;
+                config.relay = relay;
+                config.testnet = testnet;
                 Ok(())
             })
             .await?;
@@ -200,6 +210,14 @@ impl NodeManager {
 
         if bootstrap_fail_open {
             cmd.arg("--bootstrap-fail-open");
+        }
+
+        if relay {
+            cmd.arg("--relay");
+        }
+
+        if testnet {
+            cmd.arg("--testnet");
         }
 
         // Configure process
@@ -300,7 +318,7 @@ impl NodeManager {
         info!("Restarting node...");
 
         // Get current configuration
-        let (port, data_dir, peers, bootstrap_servers, bootstrap_server_keys, bootstrap_fail_open, relay_port) = if let Some(state) = self.state.read().await.as_ref() {
+        let (port, data_dir, peers, bootstrap_servers, bootstrap_server_keys, bootstrap_fail_open, relay_port, relay, testnet) = if let Some(state) = self.state.read().await.as_ref() {
             let config = self.config_manager.load_config().await?;
             (
                 Some(state.port),
@@ -310,6 +328,8 @@ impl NodeManager {
                 config.bootstrap_server_keys,
                 config.bootstrap_fail_open,
                 config.relay_port,
+                config.relay,
+                config.testnet,
             )
         } else {
             return Err(anyhow!("No node is currently running"));
@@ -332,6 +352,8 @@ impl NodeManager {
                 keys: bootstrap_server_keys,
                 fail_open: bootstrap_fail_open,
                 relay_port,
+                relay,
+                testnet,
             },
         )
         .await?;

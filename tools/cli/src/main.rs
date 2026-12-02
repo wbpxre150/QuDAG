@@ -3,7 +3,7 @@ use qudag_crypto::fingerprint::Fingerprint;
 use qudag_dag::Dag;
 use qudag_network::dark_resolver::{DarkResolver, DarkResolverError};
 use qudag_network::types::NetworkAddress;
-use qudag_network::{P2PNode, P2PDhtAdapter};
+use qudag_network::{NodeRole, P2PNode, P2PDhtAdapter};
 use rand::{thread_rng, Rng};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,6 +32,10 @@ pub struct NodeConfig {
     pub relay_port: u16,
     /// Host advertised for this node's relay service (never 0.0.0.0).
     pub advertise_host: std::net::Ipv4Addr,
+    /// Run as a relay node (stable vanity-prefixed PeerID)
+    pub relay: bool,
+    /// Testnet mode for relay key generation (instant 1-byte "R" prefix)
+    pub testnet: bool,
 }
 
 /// Parse a pinned bootstrap-server key (hex or base64).
@@ -103,6 +107,14 @@ enum Commands {
         /// Run node in background (daemon mode)
         #[arg(short = 'b', long = "background")]
         background: bool,
+
+        /// Run as a relay node (stable vanity-prefixed PeerID)
+        #[arg(long = "relay")]
+        relay: bool,
+
+        /// Testnet mode for relay key generation (instant 1-byte "R" prefix)
+        #[arg(long = "testnet")]
+        testnet: bool,
     },
 
     /// Stop a running node
@@ -171,6 +183,14 @@ enum Commands {
         /// Address advertised for this node's relay service
         #[arg(long = "advertise-host", default_value = "127.0.0.1")]
         advertise_host: std::net::Ipv4Addr,
+
+        /// Run as a relay node (stable vanity-prefixed PeerID)
+        #[arg(long = "relay")]
+        relay: bool,
+
+        /// Testnet mode for relay key generation (instant 1-byte "R" prefix)
+        #[arg(long = "testnet")]
+        testnet: bool,
     },
 
     /// Get node status
@@ -770,6 +790,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             relay_port,
             advertise_host,
             background,
+            relay,
+            testnet,
         } => {
             // Set log level
             std::env::set_var("RUST_LOG", &log_level);
@@ -795,6 +817,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             keys: bootstrap_server_key,
                             fail_open: bootstrap_fail_open,
                             relay_port,
+                            relay,
+                            testnet,
                         },
                     )
                     .await?;
@@ -817,6 +841,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bootstrap_fail_open,
                     relay_port,
                     advertise_host,
+                    relay,
+                    testnet,
                 };
 
                 // Start the real node
@@ -894,6 +920,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bootstrap_fail_open,
             relay_port,
             advertise_host,
+            relay,
+            testnet,
         } => {
             // This is the actual node process that runs
             info!("Running QuDAG node process on port {}", port);
@@ -908,6 +936,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 bootstrap_fail_open,
                 relay_port,
                 advertise_host,
+                relay,
+                testnet,
             };
 
             // Start the real node runner
@@ -2089,6 +2119,8 @@ advertise_host: node_config.advertise_host,
         relay_peer_id: Some(relay_peer_id),
         relay_state: Some(relay_service.shared_state()),
         data_dir: Some(node_config.data_dir.clone()),
+        node_role: if node_config.relay { NodeRole::Relay } else { NodeRole::Client },
+        testnet: node_config.testnet,
         ..Default::default()
     };
 

@@ -18,6 +18,7 @@ pub mod kademlia;
 pub mod message;
 pub mod metrics;
 pub mod nat_traversal;
+pub mod node_role;
 pub mod onion;
 // Optimization features disabled for initial release
 // pub mod optimized;
@@ -49,6 +50,11 @@ pub use dns::{CloudflareClient, CloudflareConfig, DnsError, DnsManager, DnsRecor
 #[allow(deprecated)]
 pub use kademlia::{BootstrapConfig, ContentRoutingConfig, KademliaDHT, PeerReputation};
 pub use message::MessageEnvelope;
+pub use node_role::{
+    generate_relay_keypair, generate_testnet_relay_keypair, has_peerid_prefix,
+    is_production_relay_peerid, is_relay_peerid, is_testnet_relay_peerid, NodeRole,
+    PEERID_PREFIX_OFFSET, RELAY_PEERID_PREFIX, TESTNET_RELAY_PREFIX,
+};
 pub use nat_traversal::{
     ConnectionType, ConnectionUpgradeManager, HolePunchCoordinator, HolePunchPhase, NatInfo,
     NatPmpClient, NatTraversalConfig, NatTraversalError, NatTraversalManager, NatTraversalStats,

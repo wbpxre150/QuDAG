@@ -30,6 +30,12 @@ pub struct NodeConfig {
     /// Relay-service listen port (the second swarm every node runs)
     #[serde(default = "default_relay_port")]
     pub relay_port: u16,
+    /// Run as a relay node (stable vanity-prefixed PeerID)
+    #[serde(default)]
+    pub relay: bool,
+    /// Testnet mode for relay key generation (instant 1-byte "R" prefix)
+    #[serde(default)]
+    pub testnet: bool,
 }
 
 fn default_relay_port() -> u16 {
@@ -86,6 +92,8 @@ impl Default for NodeConfig {
             bootstrap_server_keys: Vec::new(),
             bootstrap_fail_open: false,
             relay_port: 8001,
+            relay: false,
+            testnet: false,
         }
     }
 }
