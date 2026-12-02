@@ -93,27 +93,6 @@ impl CircuitBuilder {
             ));
         }
 
-        // Phase 4b (connection hygiene): make room for the circuit hops
-        // before building, evicting the least-valuable DHT connections when
-        // the swarm has too few connections for the required hops.
-        let connected_count = self.p2p_handle.connected_peers().await.len();
-        if connected_count < num_hops {
-            let needed_slots = num_hops - connected_count;
-            match self.p2p_handle.evict_dht_connections(needed_slots).await {
-                Ok(result) => {
-                    if !result.met_target(needed_slots) {
-                        warn!(
-                            "DHT eviction freed {} slots, needed {}; proceeding anyway",
-                            result.evicted_count, needed_slots
-                        );
-                    }
-                }
-                Err(e) => {
-                    warn!("DHT eviction unavailable ({}); proceeding anyway", e);
-                }
-            }
-        }
-
         // Hop selection: live directory nodes only (never dummies).
         let mut candidates = self.directory.nodes().await;
         candidates.retain(|n| n.last_seen.elapsed() < Duration::from_secs(3600));
@@ -203,6 +182,29 @@ impl CircuitBuilder {
     /// explicit hop list. Shared by [`Self::build_circuit`] and
     /// [`Self::build_circuit_to_peer`].
     async fn build_circuit_with_hops(&self, hops: Vec<Vec<u8>>) -> Result<u64, OnionError> {
+        // Phase 4b (connection hygiene): make room for the circuit hops
+        // before building, evicting the least-valuable DHT connections when
+        // the swarm has too few connections for the required hops. Shared by
+        // build_circuit and build_circuit_to_peer so both get identical
+        // hygiene.
+        let connected_count = self.p2p_handle.connected_peers().await.len();
+        if connected_count < hops.len() {
+            let needed_slots = hops.len() - connected_count;
+            match self.p2p_handle.evict_dht_connections(needed_slots).await {
+                Ok(result) => {
+                    if !result.met_target(needed_slots) {
+                        warn!(
+                            "DHT eviction freed {} slots, needed {}; proceeding anyway",
+                            result.evicted_count, needed_slots
+                        );
+                    }
+                }
+                Err(e) => {
+                    warn!("DHT eviction unavailable ({}); proceeding anyway", e);
+                }
+            }
+        }
+
         // Wire id is u32; the internal manager id is the same value as u64.
         let circuit_id_u32 = rand::thread_rng().gen::<u32>();
         let circuit_id = circuit_id_u32 as u64;

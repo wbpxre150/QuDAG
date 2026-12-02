@@ -279,8 +279,10 @@ impl RelayHandler {
 
     /// Dispatch an inbound cell by command.
     pub async fn handle_cell(&self, cell: Cell, peer_id: LibP2PPeerId) -> Result<(), OnionError> {
-        // Metadata only: command + circuit id, never payload bytes.
-        info!(
+        // Metadata only: command + circuit id, never payload bytes. One cell
+        // per fragment (~540 for a 1 MiB payload), so this stays at debug;
+        // the per-circuit info! marker is logged on CREATE admission.
+        debug!(
             "onion relay: forwarded cell cmd={:?} circuit={}",
             cell.command, cell.circuit_id
         );
@@ -352,6 +354,11 @@ impl RelayHandler {
                 },
             );
         }
+
+        // One info! per accepted circuit (the per-cell forwarding log is
+        // debug-level), so 'onion relay' appears once per circuit at default
+        // log level without ever touching payload bytes.
+        info!("onion relay: circuit {} accepted from {}", cell.circuit_id, peer_id);
 
         let created_payload = CreatedPayload {
             mlkem_ciphertext: ciphertext.as_bytes().to_vec(),

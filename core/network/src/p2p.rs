@@ -972,6 +972,31 @@ impl P2PNode {
         };
         let local_peer_id = LibP2PPeerId::from(local_key.public());
 
+        // A data dir first started as a client holds a non-prefixed
+        // node_keypair.bin; running --relay on it would silently degrade
+        // relay detection and hop ordering. Fail loudly instead of running a
+        // relay with a client identity — no auto-regeneration (identity
+        // stability beats convenience).
+        if config.node_role.is_relay() {
+            let prefix_ok = if config.testnet {
+                crate::node_role::is_testnet_relay_peerid(&local_peer_id)
+            } else {
+                crate::node_role::is_relay_peerid(&local_peer_id)
+            };
+            if !prefix_ok {
+                // Only reachable when an existing node_keypair.bin was loaded:
+                // a freshly generated relay keypair always carries the prefix.
+                if let Some(dir) = &config.data_dir {
+                    return Err(format!(
+                        "relay role conflict: existing node keypair at {} has PeerID {} without the required relay prefix; start with a fresh --data-dir to create a relay identity",
+                        crate::relay_service::node_keypair_path(dir).display(),
+                        local_peer_id
+                    )
+                    .into());
+                }
+            }
+        }
+
         info!("Local peer ID: {}", local_peer_id);
 
         // Build the transport
