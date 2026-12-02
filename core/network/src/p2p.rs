@@ -526,7 +526,7 @@ pub struct P2PNode {
     connected_peers: HashSet<LibP2PPeerId>,
     /// Connected peers that identified as advertising the Kademlia
     /// protocol — the only peers that can ack a DHT put. Relay swarms are
-    /// connected but reject DHT with `UnsupportedProtocols`, so they never
+    /// connected but do not advertise the Kademlia protocol, so they never
     /// enter this set and cannot inflate the publish quorum.
     dht_capable_peers: HashSet<LibP2PPeerId>,
     /// Pending requests
@@ -1667,9 +1667,9 @@ impl P2PNode {
 
                 // Track DHT capability: only a peer that advertises the
                 // Kademlia protocol can ack a put. Relay swarms (discovered
-                // via mDNS) connect but reject DHT with
-                // UnsupportedProtocols, so they must never count toward the
-                // publish quorum.
+                // via mDNS) connect but do not advertise the Kademlia
+                // protocol, so they must never count toward the publish
+                // quorum.
                 if info.protocols.contains(&kad::PROTOCOL_NAME) {
                     self.dht_capable_peers.insert(peer_id);
                 }
@@ -2503,23 +2503,41 @@ impl P2PNode {
         // The quorum must count only peers that can actually ack a DHT put:
         // connected peers that identified as advertising Kademlia. A raw
         // connection count OVERCOUNTS: the mDNS handler feeds every
-        // discovered peer — including relay swarms, which reject DHT with
-        // UnsupportedProtocols — into `connected_peers` (and into the kad
-        // routing table, so a routing-table count fails the same way). That
-        // is how a two-node network with two relay connections computed
-        // N(3) from four connections and could never satisfy it.
+        // discovered peer into the address book / kad routing table
+        // (`kademlia.add_address`), while it is connections that put peers
+        // into `connected_peers`; relay swarms — which do not advertise the
+        // Kademlia protocol and cannot ack a put — are in both, so neither
+        // count works. That is how a two-node network with two relay
+        // connections computed N(3) from four connections and could never
+        // satisfy it.
         //
-        // OVERCOUNT is structurally impossible here: a relay swarm never
-        // advertises kad over identify. A transient UNDERCOUNT (identify not
-        // yet completed) is benign and must NOT be "fixed" with a fallback:
-        // with 0 or 1 identified-capable peers the floor keeps the quorum at
-        // N(2), and the two real kad peers satisfy N(2) with their two acks.
-        // This is exactly why the measured failure was N(3), not N(2).
+        // OVERCOUNT is structurally impossible for the non-kad class: a
+        // peer that never advertises kad over identify is never counted. A
+        // counted peer can still be absent from the routing table (e.g.
+        // `add_address` returned `Pending` on a full bucket, or the peer
+        // identified with no usable listen addrs), so a counted peer may
+        // still not be queried.
+        //
+        // A transient UNDERCOUNT (identify not yet completed) is benign and
+        // must NOT be "fixed" with a fallback: with 0 or 1
+        // identified-capable peers the floor keeps the quorum at N(2), and
+        // the two real kad peers satisfy N(2) with their two acks. This is
+        // exactly why the measured failure was N(3), not N(2). Beyond the
+        // 0–1 case, an undercount cannot fail a publish; it can lower the
+        // quorum by at most one step (e.g. `N(2)` instead of `N(3)`) until
+        // identify completes, and the unconditional FilterBoth ack already
+        // makes quorum strength weak evidence.
         let dht_capable = dht_quorum_peer_count(&self.dht_capable_peers, &self.connected_peers);
         let quorum = effective_put_quorum(
             self.config.dht_put_quorum,
             self.config.kad_replication_factor,
             dht_capable,
+        );
+        debug!(
+            "dht put quorum: dht_capable={} connected={} quorum={:?}",
+            dht_capable,
+            self.connected_peers.len(),
+            quorum
         );
 
         match self
