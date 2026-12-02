@@ -195,7 +195,8 @@ pub struct NetworkConfig {
     pub max_dht_record_size: usize,
     /// Quorum applied to DHT puts on the publish path. Defaults to
     /// [`kad::Quorum::Majority`]; at publish time it is translated into a
-    /// majority of *reachable* peers, floored at 2 (see `effective_put_quorum`),
+    /// majority of *DHT-capable* (identify-verified, connected) peers,
+    /// floored at 2 (see `effective_put_quorum` and `dht_quorum_peer_count`),
     /// so the default quorum must not be satisfied by a single peer. The
     /// quorum counts put *acks*, not stores: under `StoreInserts::FilterBoth`
     /// the remote ack is unconditional, so a satisfied quorum only means that
@@ -523,6 +524,11 @@ pub struct P2PNode {
     command_rx: mpsc::UnboundedReceiver<P2PCommand>,
     /// Connected peers
     connected_peers: HashSet<LibP2PPeerId>,
+    /// Connected peers that identified as advertising the Kademlia
+    /// protocol — the only peers that can ack a DHT put. Relay swarms are
+    /// connected but reject DHT with `UnsupportedProtocols`, so they never
+    /// enter this set and cannot inflate the publish quorum.
+    dht_capable_peers: HashSet<LibP2PPeerId>,
     /// Pending requests
     pending_requests: HashMap<String, oneshot::Sender<QuDagResponse>>,
     /// Pending DHT put queries awaiting confirmation
@@ -1094,6 +1100,7 @@ impl P2PNode {
             event_tx,
             command_rx,
             connected_peers: HashSet::new(),
+            dht_capable_peers: HashSet::new(),
             pending_requests: HashMap::new(),
             pending_dht_puts: HashMap::new(),
             pending_dht_gets: HashMap::new(),
@@ -1320,6 +1327,7 @@ impl P2PNode {
                 );
                 if num_established == 0 {
                     self.connected_peers.remove(&peer_id);
+                    self.dht_capable_peers.remove(&peer_id);
                     self.event_tx.send(P2PEvent::PeerDisconnected(peer_id))?;
 
                     // Update router
@@ -1656,6 +1664,15 @@ impl P2PNode {
                     "Identified peer {}: protocols={:?}, agent={}",
                     peer_id, info.protocols, info.agent_version
                 );
+
+                // Track DHT capability: only a peer that advertises the
+                // Kademlia protocol can ack a put. Relay swarms (discovered
+                // via mDNS) connect but reject DHT with
+                // UnsupportedProtocols, so they must never count toward the
+                // publish quorum.
+                if info.protocols.contains(&kad::PROTOCOL_NAME) {
+                    self.dht_capable_peers.insert(peer_id);
+                }
 
                 // Add observed addresses to Kademlia
                 for addr in &info.listen_addrs {
@@ -2483,14 +2500,26 @@ impl P2PNode {
         // peers accepted the put message; durability still rests on the
         // remote read-back.
         //
-        // Note the coupling: the quorum derives from the CONNECTED-peer
-        // count, but kad's put query walks the routing table (kbuckets), so
-        // a connected-but-unroutable peer inflates the quorum. (Today the
-        // CLI adds every `--peer` to the routing table, so the sets coincide.)
+        // The quorum must count only peers that can actually ack a DHT put:
+        // connected peers that identified as advertising Kademlia. A raw
+        // connection count OVERCOUNTS: the mDNS handler feeds every
+        // discovered peer — including relay swarms, which reject DHT with
+        // UnsupportedProtocols — into `connected_peers` (and into the kad
+        // routing table, so a routing-table count fails the same way). That
+        // is how a two-node network with two relay connections computed
+        // N(3) from four connections and could never satisfy it.
+        //
+        // OVERCOUNT is structurally impossible here: a relay swarm never
+        // advertises kad over identify. A transient UNDERCOUNT (identify not
+        // yet completed) is benign and must NOT be "fixed" with a fallback:
+        // with 0 or 1 identified-capable peers the floor keeps the quorum at
+        // N(2), and the two real kad peers satisfy N(2) with their two acks.
+        // This is exactly why the measured failure was N(3), not N(2).
+        let dht_capable = dht_quorum_peer_count(&self.dht_capable_peers, &self.connected_peers);
         let quorum = effective_put_quorum(
             self.config.dht_put_quorum,
             self.config.kad_replication_factor,
-            self.connected_peers.len(),
+            dht_capable,
         );
 
         match self
@@ -2699,6 +2728,17 @@ fn extract_peer_id(addr: &Multiaddr) -> Option<LibP2PPeerId> {
     })
 }
 
+/// Count the connected peers that are identify-verified as DHT-capable
+/// (they advertised the Kademlia protocol). A connected peer that never
+/// identified as kad-capable (e.g. a relay swarm) and a capable peer that
+/// is no longer connected are both excluded.
+fn dht_quorum_peer_count(
+    capable: &HashSet<LibP2PPeerId>,
+    connected: &HashSet<LibP2PPeerId>,
+) -> usize {
+    capable.intersection(connected).count()
+}
+
 /// Translate a configured DHT put quorum into one the network can actually
 /// satisfy. libp2p-kad 0.49 evaluates [`kad::Quorum::Majority`] against the
 /// configured replication factor (7 by default), so a literal Majority would
@@ -2872,6 +2912,32 @@ mod tests {
             NetworkConfig::default().dht_put_quorum,
             kad::Quorum::Majority
         ));
+    }
+
+    #[test]
+    fn test_dht_quorum_peer_count() {
+        // Empty sets -> 0.
+        let empty: HashSet<LibP2PPeerId> = HashSet::new();
+        assert_eq!(dht_quorum_peer_count(&empty, &empty), 0);
+
+        let a = LibP2PPeerId::random();
+        let b = LibP2PPeerId::random();
+        let relay = LibP2PPeerId::random();
+
+        // Capable subset of connected: the intersection counts, and a
+        // connected peer that never identified as kad-capable (e.g. a relay
+        // swarm) does not.
+        let capable: HashSet<LibP2PPeerId> = [a, b].into_iter().collect();
+        let connected: HashSet<LibP2PPeerId> = [a, b, relay].into_iter().collect();
+        assert_eq!(dht_quorum_peer_count(&capable, &connected), 2);
+
+        // A capable peer that is no longer connected does not count.
+        let connected_a: HashSet<LibP2PPeerId> = [a].into_iter().collect();
+        assert_eq!(dht_quorum_peer_count(&capable, &connected_a), 1);
+
+        // Disjoint sets -> 0.
+        let only_relay: HashSet<LibP2PPeerId> = [relay].into_iter().collect();
+        assert_eq!(dht_quorum_peer_count(&capable, &only_relay), 0);
     }
 
     #[tokio::test]
