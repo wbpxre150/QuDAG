@@ -76,6 +76,8 @@ pub struct MessengerStatus {
     pub connected_peers: Vec<String>,
     /// Onion circuits built by this node's messenger.
     pub circuit_count: u64,
+    /// Inbound onion messages dropped because the delivery queue was full.
+    pub dropped_incoming: u64,
     /// Node role label ("client" or "relay").
     pub node_role: String,
 }

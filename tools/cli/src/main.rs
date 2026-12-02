@@ -2393,10 +2393,13 @@ advertise_host: node_config.advertise_host,
 
     // Messenger service: identity, contacts, inbox, and onion message routing
     let messenger = Arc::new(
-        MessengerState::new(p2p_handle.clone(), &node_config.data_dir.join("messenger"))
+        MessengerState::new(p2p_handle.clone(), &node_config.data_dir)
             .await
             .map_err(|e| format!("Failed to create messenger state: {}", e))?,
     );
+    // Non-blocking inbound delivery: OnionMessageDelivered events are forwarded
+    // to a worker task so the P2P event loop is never blocked per payload.
+    let messenger_incoming = messenger.spawn_incoming_worker();
 
     println!("✓ QuDAG node started successfully");
     println!("  P2P networking: Active");
@@ -2520,14 +2523,14 @@ advertise_host: node_config.advertise_host,
                         info!("Peer disconnected: {}", peer_id);
                     }
                     qudag_network::P2PEvent::OnionMessageDelivered { peer_id, payload } => {
-                        match messenger.handle_incoming(peer_id, &payload).await {
-                            Ok(id) => {
-                                info!("Messenger: onion message {} delivered from {}", id, peer_id)
-                            }
-                            Err(e) => warn!(
-                                "Messenger: failed to handle onion message from {}: {}",
-                                peer_id, e
-                            ),
+                        // Forward to the inbound worker; never block the event
+                        // loop, never drop silently.
+                        if messenger_incoming.try_send((peer_id, payload)).is_err() {
+                            messenger.record_dropped_incoming();
+                            warn!(
+                                "Messenger: inbound delivery queue full, dropping onion message from {}",
+                                peer_id
+                            );
                         }
                     }
                     _ => {

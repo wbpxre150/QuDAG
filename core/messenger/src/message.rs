@@ -21,7 +21,9 @@ pub const OUTBOX_FILE: &str = "outbox.json";
 /// A messenger message.
 ///
 /// `content` is a bincode-serialized [`crate::EncryptedEnvelope`]; `signature`
-/// is the sender's ML-DSA signature over `content`.
+/// is the sender's ML-DSA signature over the length-prefixed canonical tuple
+/// `from_address ‖ to_address ‖ id ‖ timestamp ‖ content`
+/// (see [`Message::signing_input`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     /// Unique message ID (uuid v4).
@@ -56,6 +58,26 @@ impl Message {
             read: false,
             read_at: None,
         }
+    }
+
+    /// The ML-DSA signing input: the length-prefixed canonical tuple
+    /// `from_address ‖ to_address ‖ id ‖ timestamp ‖ content`.
+    ///
+    /// Every variable-length field is prefixed with its byte length (u64 LE);
+    /// `timestamp` is a fixed-width i64 LE. Signer and verifier must use this
+    /// exact encoding.
+    pub fn signing_input(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let push = |out: &mut Vec<u8>, bytes: &[u8]| {
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytes);
+        };
+        push(&mut out, self.from_address.as_bytes());
+        push(&mut out, self.to_address.as_bytes());
+        push(&mut out, self.id.as_bytes());
+        out.extend_from_slice(&self.timestamp.to_le_bytes());
+        push(&mut out, &self.content);
+        out
     }
 
     /// Mark the message as read with the current timestamp.
@@ -104,8 +126,14 @@ impl MessageStore {
     }
 
     /// Append a message to the inbox and persist.
+    ///
+    /// Rejects a `message.id` already present: replayed cells must not
+    /// duplicate inbox entries or re-stamp ids.
     pub async fn add_inbox(&self, message: Message) -> Result<()> {
         let mut inbox = self.inbox.write().await;
+        if inbox.iter().any(|m| m.id == message.id) {
+            return Err(MessengerError::DuplicateMessage(message.id));
+        }
         inbox.push_back(message);
         self.save_queue(INBOX_FILE, &inbox)
     }

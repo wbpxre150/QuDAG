@@ -503,6 +503,7 @@ struct MessengerStatusInfo {
     connected_peers: Vec<String>,
     circuit_count: u64,
     node_role: String,
+    dropped_incoming: u64,
 }
 
 /// Result of the `messenger_send` RPC.
@@ -1876,6 +1877,7 @@ impl CommandRouter {
                         println!("    - {}", peer);
                     }
                     println!("  Circuits built: {}", status.circuit_count);
+                    println!("  Dropped inbound: {}", status.dropped_incoming);
                 }
                 Ok(())
             }

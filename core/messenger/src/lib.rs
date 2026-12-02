@@ -32,7 +32,7 @@ pub use contacts::{Contact, ContactStore};
 pub use crypto::{EncryptedEnvelope, MessengerCrypto};
 pub use identity::{IdentityStore, NodeIdentity, MESSENGER_DIR};
 pub use message::{Message, MessageStore};
-pub use state::{DarkStatus, MessengerState, ResolvedRecord};
+pub use state::{DarkStatus, Inbox, MessengerState, ResolvedRecord};
 
 /// Errors that can occur in the messenger.
 #[derive(Debug, Error)]
@@ -68,6 +68,14 @@ pub enum MessengerError {
     /// A contact with the given dark address already exists.
     #[error("contact already exists: {0}")]
     ContactExists(String),
+
+    /// A message with the same id is already in the inbox (replayed cell).
+    #[error("duplicate message id in inbox: {0}")]
+    DuplicateMessage(String),
+
+    /// An inbound payload exceeds the onion `MAX_MESSAGE_SIZE` limit.
+    #[error("payload too large: {size} bytes (limit {limit})")]
+    PayloadTooLarge { size: usize, limit: usize },
 
     /// No messenger identity exists yet (create one with a name first).
     #[error("no messenger identity: create one with `qudag messenger identity --name <name>`")]

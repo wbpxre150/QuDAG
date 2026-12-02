@@ -54,6 +54,7 @@ impl MessengerRpc for StubMessenger {
             connected_peers: vec!["12D3KooStubPeerId".to_string()],
             circuit_count: 1,
             node_role: "client".to_string(),
+            dropped_incoming: 0,
         })
     }
 

@@ -33,6 +33,7 @@ libp2p = "0.57"
 
 # Async / utils
 tokio.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 async-trait.workspace = true
 

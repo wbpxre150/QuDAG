@@ -1623,6 +1623,7 @@ mod messenger_rpc_tests {
                 connected_peers: vec!["16Uiu2HpsPeer".to_string()],
                 circuit_count: 3,
                 node_role: "client".to_string(),
+                dropped_incoming: 0,
             })
         }
 
