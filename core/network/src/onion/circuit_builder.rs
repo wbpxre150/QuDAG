@@ -187,6 +187,13 @@ impl CircuitBuilder {
         // the swarm has too few connections for the required hops. Shared by
         // build_circuit and build_circuit_to_peer so both get identical
         // hygiene.
+        //
+        // Ordering note: this runs after hop *selection* but before any
+        // CREATE, which is where it matters — eviction only frees transport
+        // slots for hops that were already chosen, so it cannot change which
+        // hops are picked (selection reads the directory, not the connection
+        // set). Hoisting it ahead of selection would run it on a `num_hops`
+        // count that selection may not end up using.
         let connected_count = self.p2p_handle.connected_peers().await.len();
         if connected_count < hops.len() {
             let needed_slots = hops.len() - connected_count;

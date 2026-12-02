@@ -61,6 +61,22 @@ pub enum DarkResolverError {
     MlDsaError(#[from] MlDsaError),
 }
 
+/// What the local cache says about an existing registration for a domain.
+///
+/// Registration uses this to decide what a `DomainExists` failure actually
+/// means (see [`DarkResolver::existing_registration`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingRegistration {
+    /// The domain is not in the local cache.
+    Absent,
+    /// Cached under the same signing key: a re-registration.
+    SameKey,
+    /// Cached under a different signing key: the record is owned by that key.
+    OtherKey,
+    /// Cached but expired: not a live registration, safe to republish.
+    Expired,
+}
+
 /// A resolved dark domain record with quantum-resistant signatures
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DarkDomainRecord {
@@ -995,6 +1011,34 @@ impl DarkResolver {
         Ok(())
     }
 
+    /// Classify the local cache entry for `domain` against a candidate
+    /// signing key, without consulting the DHT.
+    ///
+    /// `register_domain_with_keys` reports [`DarkResolverError::DomainExists`]
+    /// for any cached entry, including an expired one. Callers must not treat
+    /// that as "already registered": a record under the same key is a
+    /// re-registration, a record under another key is cryptographically owned
+    /// by that key (the record validator rejects a different-key put on every
+    /// replica), and an expired record is not a live registration at all —
+    /// drop it with [`Self::cleanup_expired`] and republish.
+    pub fn existing_registration(
+        &self,
+        domain: &str,
+        signing_public_key: &[u8],
+    ) -> Result<ExistingRegistration, DarkResolverError> {
+        let domains = self
+            .domains
+            .read()
+            .map_err(|_| DarkResolverError::StorageError)?;
+        match domains.get(domain) {
+            None => Ok(ExistingRegistration::Absent),
+            Some(record) if record.is_expired() => Ok(ExistingRegistration::Expired),
+            Some(record) if record.signing_public_key == signing_public_key => {
+                Ok(ExistingRegistration::SameKey)
+            }
+            Some(_) => Ok(ExistingRegistration::OtherKey),
+        }
+    }
     /// Check whether `signing_public_key` owns the domain's current record.
     pub fn owns_domain(
         &self,
@@ -1240,6 +1284,93 @@ mod tests {
         // Should now be not found
         let result = resolver.lookup_domain("expired.dark");
         assert!(matches!(result, Err(DarkResolverError::DomainNotFound)));
+    }
+
+    #[test]
+    fn test_existing_registration_classification() {
+        let mut rng = thread_rng();
+        let resolver = DarkResolver::new();
+        let signing_keypair = MlDsaKeyPair::generate(&mut rng).unwrap();
+        let other_keypair = MlDsaKeyPair::generate(&mut rng).unwrap();
+        let (kem_public, _) = MlKem768::keygen().unwrap();
+        let key = signing_keypair.public_key().to_vec();
+
+        // Absent: nothing cached for this domain.
+        assert_eq!(
+            resolver.existing_registration("alice.dark", &key).unwrap(),
+            ExistingRegistration::Absent
+        );
+
+        // Same key: this is a re-registration.
+        resolver
+            .register_domain_with_keys(
+                &signing_keypair,
+                kem_public.as_bytes().to_vec(),
+                "alice.dark",
+                vec![NetworkAddress::new([1, 2, 3, 4], 8080)],
+                None,
+                3600,
+                PeerId::random(),
+                vec![0x00, 0x2a, 7, 8, 9],
+            )
+            .unwrap();
+        assert_eq!(
+            resolver.existing_registration("alice.dark", &key).unwrap(),
+            ExistingRegistration::SameKey
+        );
+
+        // Different key: the record is owned by that key.
+        assert_eq!(
+            resolver
+                .existing_registration("alice.dark", other_keypair.public_key())
+                .unwrap(),
+            ExistingRegistration::OtherKey
+        );
+    }
+
+    #[test]
+    fn test_existing_registration_reports_expired_as_republishable() {
+        let mut rng = thread_rng();
+        let resolver = DarkResolver::new();
+        let signing_keypair = MlDsaKeyPair::generate(&mut rng).unwrap();
+        let (kem_public, _) = MlKem768::keygen().unwrap();
+        let mut record = DarkDomainRecord {
+            domain: "stale.dark".to_string(),
+            signing_public_key: signing_keypair.public_key().to_vec(),
+            encryption_public_key: kem_public.as_bytes().to_vec(),
+            addresses: vec![NetworkAddress::new([1, 2, 3, 4], 8080)],
+            alias: None,
+            ttl: 60,
+            registered_at: 1000,
+            expires_at: 1060, // long expired
+            owner_id: PeerId::random(),
+            libp2p_peer_id: vec![],
+            signature: vec![],
+            metadata: HashMap::new(),
+        };
+        record.sign(&signing_keypair).unwrap();
+        {
+            let mut domains = resolver.domains.write().unwrap();
+            domains.insert("stale.dark".to_string(), record);
+        }
+
+        // An expired entry is not a live registration: report Expired even for
+        // the owning key, so the caller republishes instead of reporting
+        // "already registered".
+        assert_eq!(
+            resolver
+                .existing_registration("stale.dark", signing_keypair.public_key())
+                .unwrap(),
+            ExistingRegistration::Expired
+        );
+        // Dropping it makes the next publish a fresh one.
+        assert_eq!(resolver.cleanup_expired().unwrap(), 1);
+        assert_eq!(
+            resolver
+                .existing_registration("stale.dark", signing_keypair.public_key())
+                .unwrap(),
+            ExistingRegistration::Absent
+        );
     }
 
     #[test]
