@@ -446,6 +446,12 @@ pub enum P2PCommand {
         hops: usize,
         response: oneshot::Sender<Result<u64, Box<dyn Error + Send + Sync>>>,
     },
+    /// Build a circuit over onion cells whose exit is the target peer (Phase 3b)
+    BuildOnionCircuitToPeer {
+        target: LibP2PPeerId,
+        hops: usize,
+        response: oneshot::Sender<Result<u64, Box<dyn Error + Send + Sync>>>,
+    },
     /// List the node ids currently in the live onion directory (Phase 3b)
     GetDirectoryNodes {
         response: oneshot::Sender<Vec<Vec<u8>>>,
@@ -661,6 +667,27 @@ impl P2PHandle {
         let (tx, rx) = oneshot::channel();
         self.command_tx
             .send(P2PCommand::BuildOnionCircuit {
+                hops,
+                response: tx,
+            })
+            .map_err(|_| "P2P node offline")?;
+        rx.await.map_err(|_| "Command failed")?
+    }
+
+    /// Build a circuit over onion cells whose exit is the target peer (Phase 3b).
+    ///
+    /// Intermediates are picked from the live directory (relay-prefixed peers
+    /// first); the target must already be in the directory (prime it with
+    /// `CircuitBuilder::ensure_peer_in_directory`).
+    pub async fn build_onion_circuit_to_peer(
+        &self,
+        target: LibP2PPeerId,
+        hops: usize,
+    ) -> Result<u64, Box<dyn Error + Send + Sync>> {
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(P2PCommand::BuildOnionCircuitToPeer {
+                target,
                 hops,
                 response: tx,
             })
@@ -2242,6 +2269,21 @@ impl P2PNode {
                 let builder = self.circuit_builder.clone();
                 tokio::spawn(async move {
                     let result = builder.build_circuit(hops).await;
+                    let _ = response.send(result.map_err(|e| {
+                        Box::<dyn Error + Send + Sync>::from(e.to_string())
+                    }));
+                });
+            }
+            P2PCommand::BuildOnionCircuitToPeer {
+                target,
+                hops,
+                response,
+            } => {
+                // Build off the event-loop path: the build awaits the CREATED
+                // cell, which is delivered by the event loop itself.
+                let builder = self.circuit_builder.clone();
+                tokio::spawn(async move {
+                    let result = builder.build_circuit_to_peer(&target, hops).await;
                     let _ = response.send(result.map_err(|e| {
                         Box::<dyn Error + Send + Sync>::from(e.to_string())
                     }));

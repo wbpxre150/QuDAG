@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, RwLock};
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 /// Bounds the wait for the CREATED response after sending CREATE during an
 /// EXTEND operation (the circuit builder uses the same bound).
@@ -279,6 +279,11 @@ impl RelayHandler {
 
     /// Dispatch an inbound cell by command.
     pub async fn handle_cell(&self, cell: Cell, peer_id: LibP2PPeerId) -> Result<(), OnionError> {
+        // Metadata only: command + circuit id, never payload bytes.
+        info!(
+            "onion relay: forwarded cell cmd={:?} circuit={}",
+            cell.command, cell.circuit_id
+        );
         match cell.command {
             CellCommand::Create => self.handle_create_cell(cell, peer_id).await,
             CellCommand::Extend => self.handle_extend_cell(cell, peer_id).await,

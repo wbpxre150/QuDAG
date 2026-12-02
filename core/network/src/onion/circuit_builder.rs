@@ -15,7 +15,9 @@ use super::cells::{
     Cell, CellCommand, CreatedPayload, CreatePayload, ExtendedPayload, ExtendPayload, HandshakeType,
     RelayCommand, RelayPayload,
 };
+use crate::node_role::is_relay_peerid;
 use crate::p2p::P2PHandle;
+use libp2p::Multiaddr;
 use libp2p::PeerId as LibP2PPeerId;
 use qudag_crypto::kem::Ciphertext;
 use qudag_crypto::ml_kem::MlKem768;
@@ -125,6 +127,123 @@ impl CircuitBuilder {
         }
         let hops: Vec<Vec<u8>> = candidates.into_iter().take(num_hops).map(|n| n.id).collect();
 
+        self.build_circuit_with_hops(hops).await
+    }
+
+    /// Build a circuit whose final hop is the chosen recipient `target`.
+    ///
+    /// Intermediates are picked from the live directory (same freshness
+    /// filter as [`Self::build_circuit`]), relay-prefixed peers first,
+    /// excluding the target and the local peer. The target must already be
+    /// in the directory (prime it with [`Self::ensure_peer_in_directory`]).
+    /// The CREATE/EXTEND/activate flow and the rate-limit/capacity
+    /// bookkeeping are identical to [`Self::build_circuit`].
+    pub async fn build_circuit_to_peer(
+        &self,
+        target: &LibP2PPeerId,
+        num_hops: usize,
+    ) -> Result<u64, OnionError> {
+        if num_hops < 2 {
+            return Err(OnionError::RouteError(
+                "circuit to a destination requires at least 2 hops".into(),
+            ));
+        }
+
+        let target_bytes = target.to_bytes();
+        let local_bytes = self.p2p_handle.local_peer_id().await.to_bytes();
+
+        // The target must already be a known directory node (prime it first).
+        let nodes = self.directory.nodes().await;
+        if !nodes.iter().any(|n| n.id == target_bytes) {
+            return Err(OnionError::RouteError(format!(
+                "target peer {} is not in the onion directory; prime it first with ensure_peer_in_directory",
+                target
+            )));
+        }
+
+        // Hop selection: live directory nodes only (never dummies), same
+        // freshness filter as build_circuit, excluding the target and the
+        // local peer.
+        let mut candidates: Vec<_> = nodes
+            .into_iter()
+            .filter(|n| {
+                n.last_seen.elapsed() < Duration::from_secs(3600)
+                    && n.id != target_bytes
+                    && n.id != local_bytes
+            })
+            .collect();
+        // Relay-prefixed peers first, then deterministic (oldest-seen first).
+        candidates.sort_by(|a, b| {
+            let a_relay = LibP2PPeerId::from_bytes(&a.id)
+                .map(|p| is_relay_peerid(&p))
+                .unwrap_or(false);
+            let b_relay = LibP2PPeerId::from_bytes(&b.id)
+                .map(|p| is_relay_peerid(&p))
+                .unwrap_or(false);
+            b_relay
+                .cmp(&a_relay)
+                .then_with(|| a.last_seen.cmp(&b.last_seen).then_with(|| a.id.cmp(&b.id)))
+        });
+        let intermediate_count = num_hops - 1;
+        if candidates.len() < intermediate_count {
+            return Err(OnionError::RouteError(format!(
+                "not enough live nodes in directory for intermediates: have {}, need {}",
+                candidates.len(),
+                intermediate_count
+            )));
+        }
+        let mut hops: Vec<Vec<u8>> =
+            candidates.into_iter().take(intermediate_count).map(|n| n.id).collect();
+        hops.push(target_bytes);
+
+        self.build_circuit_with_hops(hops).await
+    }
+
+    /// Prime `target` in the live onion directory.
+    ///
+    /// The directory is only fed by the `QuDagRequest::OnionKey` exchange on
+    /// connect, so each advertised address is added to the Kademlia table and
+    /// dialed, then the directory is polled until the target appears (bounded
+    /// 10 s wait).
+    pub async fn ensure_peer_in_directory(
+        &self,
+        target: &LibP2PPeerId,
+        addresses: &[Multiaddr],
+    ) -> Result<(), OnionError> {
+        for addr in addresses {
+            if let Err(e) = self.p2p_handle.add_address(*target, addr.clone()).await {
+                warn!("ensure_peer_in_directory: add_address failed for {}: {e}", target);
+            }
+            if let Err(e) = self.p2p_handle.dial(addr.clone()).await {
+                warn!("ensure_peer_in_directory: dial failed for {}: {e}", addr);
+            }
+        }
+
+        let target_bytes = target.to_bytes();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ids = self
+                .p2p_handle
+                .directory_node_ids()
+                .await
+                .map_err(|e| OnionError::RouteError(format!("failed to read directory: {e}")))?;
+            if ids.contains(&target_bytes) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(OnionError::RouteError(format!(
+                    "target peer {} did not appear in the onion directory within 10 s",
+                    target
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Register, build (CREATE/EXTEND per hop) and activate a circuit for an
+    /// explicit hop list. Shared by [`Self::build_circuit`] and
+    /// [`Self::build_circuit_to_peer`].
+    async fn build_circuit_with_hops(&self, hops: Vec<Vec<u8>>) -> Result<u64, OnionError> {
         // Wire id is u32; the internal manager id is the same value as u64.
         let circuit_id_u32 = rand::thread_rng().gen::<u32>();
         let circuit_id = circuit_id_u32 as u64;
