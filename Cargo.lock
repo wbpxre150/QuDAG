@@ -4174,6 +4174,7 @@ dependencies = [
  "chacha20poly1305 0.10.1",
  "libp2p",
  "qudag-crypto",
+ "qudag-network",
  "rand 0.8.8",
  "serde",
  "serde_json",
