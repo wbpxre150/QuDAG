@@ -2,6 +2,7 @@ use crate::peer_manager::{PeerManager, PeerManagerConfig};
 use crate::rpc::{NodeStatus, RpcClient};
 use crate::CliError;
 use anyhow::Result;
+use qudag_messenger::rpc::key_fingerprint;
 use rand::{thread_rng, Rng};
 use serde::{Deserialize, Serialize};
 use serde_json;
@@ -483,6 +484,95 @@ fn format_status_as_table(status: &NodeStatusResponse, verbose: bool) -> Result<
     );
 
     Ok(output)
+}
+
+/// Messenger identity info returned by the `messenger_identity` RPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MessengerIdentityInfo {
+    dark_address: String,
+    app_peer_id: String,
+    signing_key_fingerprint: String,
+    kem_key_length: usize,
+    node_role: String,
+}
+
+/// Node + messenger status returned by the `messenger_status` RPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MessengerStatusInfo {
+    identity: Option<MessengerIdentityInfo>,
+    connected_peers: Vec<String>,
+    circuit_count: u64,
+    node_role: String,
+}
+
+/// Result of the `messenger_send` RPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MessengerSendResult {
+    message_id: String,
+    circuit_hops: Vec<String>,
+}
+
+/// One inbox entry from the `messenger_inbox` RPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MessengerInboxEntry {
+    id: String,
+    from_address: String,
+    to_address: String,
+    timestamp: i64,
+    read: bool,
+    read_at: Option<i64>,
+}
+
+/// Result of the `messenger_read` RPC (decrypted plaintext).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MessengerReadResult {
+    id: String,
+    from_address: String,
+    timestamp: i64,
+    plaintext: String,
+}
+
+/// DHT metrics from the `messenger_dht_metrics` RPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MessengerDhtMetrics {
+    domains_registered: u64,
+    last_resolve_domain: Option<String>,
+    last_resolve_found: Option<bool>,
+    quorum: u32,
+}
+
+/// A contact from the `messenger_contacts_list` RPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MessengerContact {
+    dark_address: String,
+    display_name: String,
+    peer_id: String,
+    public_signing_key: Vec<u8>,
+    public_kem_key: Vec<u8>,
+    reputation: f64,
+    first_contact: i64,
+    last_seen: Option<i64>,
+}
+
+/// Dark registration status from the `messenger_dark_register` and
+/// `messenger_dark_status` RPCs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MessengerDarkStatus {
+    domain: String,
+    registered: bool,
+    expires_at: Option<u64>,
+    addresses: Vec<serde_json::Value>,
+}
+
+/// Result of the `messenger_dark_check` RPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MessengerDarkCheck {
+    domain: String,
+    found: bool,
+    peer_id: Option<String>,
+    signing_key_fingerprint: Option<String>,
+    kem_key_length: Option<usize>,
+    expires_at: Option<u64>,
 }
 
 /// Command routing and dispatch logic
@@ -1699,6 +1789,463 @@ impl CommandRouter {
         println!("✓ Configuration reset to defaults");
 
         Ok(())
+    }
+
+    // ===== MESSENGER COMMANDS =====
+    // One handler per `qudag messenger` subcommand; each speaks to the
+    // node's JSON-RPC server over `messenger_*` methods.
+
+    /// Route and execute `messenger identity`
+    pub async fn handle_messenger_identity(
+        &self,
+        rpc_port: u16,
+        name: Option<&str>,
+        format: &str,
+    ) -> Result<(), CliError> {
+        info!("Executing messenger identity command");
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(30));
+
+        match client.messenger_identity(name).await {
+            Ok(raw) => {
+                let info: MessengerIdentityInfo = serde_json::from_value(raw)
+                    .map_err(|e| CliError::Command(format!("Invalid identity response: {}", e)))?;
+                if format == "json" {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&info)
+                            .map_err(|e| CliError::Command(format!("Failed to serialize: {}", e)))?
+                    );
+                } else {
+                    println!("✓ Messenger identity");
+                    println!("  Dark Address: {}", info.dark_address);
+                    println!("  App Peer ID: {}", info.app_peer_id);
+                    println!(
+                        "  Signing key: ML-DSA-65 (fingerprint {})",
+                        info.signing_key_fingerprint
+                    );
+                    println!("  KEM key: ML-KEM-768 ({} bytes)", info.kem_key_length);
+                    println!("  Node role: {}", info.node_role);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Failed to get messenger identity: {}", e);
+                Err(CliError::Command(format!(
+                    "Failed to get messenger identity: {}",
+                    e
+                )))
+            }
+        }
+    }
+
+    /// Route and execute `messenger status`
+    pub async fn handle_messenger_status(
+        &self,
+        rpc_port: u16,
+        format: &str,
+    ) -> Result<(), CliError> {
+        info!("Executing messenger status command");
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(30));
+
+        match client.messenger_status().await {
+            Ok(raw) => {
+                let status: MessengerStatusInfo = serde_json::from_value(raw)
+                    .map_err(|e| CliError::Command(format!("Invalid status response: {}", e)))?;
+                if format == "json" {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status)
+                            .map_err(|e| CliError::Command(format!("Failed to serialize: {}", e)))?
+                    );
+                } else {
+                    println!("✓ Node status");
+                    println!("  Node role: {}", status.node_role);
+                    match &status.identity {
+                        Some(identity) => {
+                            println!("  Dark Address: {}", identity.dark_address);
+                            println!("  App Peer ID: {}", identity.app_peer_id);
+                        }
+                        None => {
+                            println!("  Dark Address: none (create with `qudag messenger identity --name <name>`)");
+                        }
+                    }
+                    println!("  Connected peers: {}", status.connected_peers.len());
+                    for peer in &status.connected_peers {
+                        println!("    - {}", peer);
+                    }
+                    println!("  Circuits built: {}", status.circuit_count);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Failed to get messenger status: {}", e);
+                Err(CliError::Command(format!("Failed to get messenger status: {}", e)))
+            }
+        }
+    }
+
+    /// Route and execute `messenger send`
+    pub async fn handle_messenger_send(
+        &self,
+        rpc_port: u16,
+        address: &str,
+        message: &str,
+    ) -> Result<(), CliError> {
+        info!("Executing messenger send command to {}", address);
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(60));
+
+        match client.messenger_send(address, message).await {
+            Ok(raw) => {
+                let result: MessengerSendResult = serde_json::from_value(raw)
+                    .map_err(|e| CliError::Command(format!("Invalid send response: {}", e)))?;
+                println!("✓ Message sent to {}", address);
+                println!("  Message ID: {}", result.message_id);
+                if result.circuit_hops.is_empty() {
+                    println!("  Circuit hops: (none reported)");
+                } else {
+                    println!("  Circuit hops: {}", result.circuit_hops.join(" -> "));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Failed to send message to {}: {}", address, e);
+                Err(CliError::Command(format!(
+                    "Failed to send message to {}: {}",
+                    address, e
+                )))
+            }
+        }
+    }
+
+    /// Route and execute `messenger inbox`
+    pub async fn handle_messenger_inbox(
+        &self,
+        rpc_port: u16,
+        format: &str,
+    ) -> Result<(), CliError> {
+        info!("Executing messenger inbox command");
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(30));
+
+        match client.messenger_inbox().await {
+            Ok(raw) => {
+                let entries: Vec<MessengerInboxEntry> = serde_json::from_value(raw)
+                    .map_err(|e| CliError::Command(format!("Invalid inbox response: {}", e)))?;
+                if format == "json" {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&entries)
+                            .map_err(|e| CliError::Command(format!("Failed to serialize: {}", e)))?
+                    );
+                } else if entries.is_empty() {
+                    println!("Inbox is empty");
+                } else {
+                    println!("Inbox ({}):", entries.len());
+                    for (i, entry) in entries.iter().enumerate() {
+                        let marker = if entry.read { "read" } else { "unread" };
+                        println!(
+                            "  #{}  {}  {:<24}  {}",
+                            i + 1,
+                            entry.timestamp,
+                            entry.from_address,
+                            marker
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Failed to list inbox: {}", e);
+                Err(CliError::Command(format!("Failed to list inbox: {}", e)))
+            }
+        }
+    }
+
+    /// Route and execute `messenger read`
+    pub async fn handle_messenger_read(&self, rpc_port: u16, index: usize) -> Result<(), CliError> {
+        info!("Executing messenger read command for index {}", index);
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(30));
+
+        match client.messenger_read(index).await {
+            Ok(raw) => {
+                let result: MessengerReadResult = serde_json::from_value(raw)
+                    .map_err(|e| CliError::Command(format!("Invalid read response: {}", e)))?;
+                println!("From: {}", result.from_address);
+                println!("Time: {}", result.timestamp);
+                println!("{}", result.plaintext);
+                println!("✓ Message #{} marked as read", index);
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Failed to read message {}: {}", index, e);
+                Err(CliError::Command(format!("Failed to read message {}: {}", index, e)))
+            }
+        }
+    }
+
+    /// Route and execute `messenger dht-metrics`
+    pub async fn handle_messenger_dht_metrics(&self, rpc_port: u16) -> Result<(), CliError> {
+        info!("Executing messenger dht-metrics command");
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(30));
+
+        match client.messenger_dht_metrics().await {
+            Ok(raw) => {
+                let metrics: MessengerDhtMetrics = serde_json::from_value(raw)
+                    .map_err(|e| CliError::Command(format!("Invalid dht-metrics response: {}", e)))?;
+                println!("✓ DHT metrics");
+                println!("  Domains registered: {}", metrics.domains_registered);
+                match (&metrics.last_resolve_domain, metrics.last_resolve_found) {
+                    (Some(domain), Some(found)) => println!(
+                        "  Last resolve: {} ({})",
+                        domain,
+                        if found { "found" } else { "not found" }
+                    ),
+                    (Some(domain), None) => {
+                        println!("  Last resolve: {} (result unknown)", domain)
+                    }
+                    _ => println!("  Last resolve: none"),
+                }
+                println!("  Quorum: {}", metrics.quorum);
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Failed to get dht metrics: {}", e);
+                Err(CliError::Command(format!("Failed to get dht metrics: {}", e)))
+            }
+        }
+    }
+
+    /// Route and execute `messenger contacts add`
+    pub async fn handle_messenger_contacts_add(
+        &self,
+        rpc_port: u16,
+        address: &str,
+        display_name: Option<&str>,
+    ) -> Result<(), CliError> {
+        info!("Executing messenger contacts add command for {}", address);
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(30));
+
+        match client.messenger_contacts_add(address, display_name).await {
+            Ok(raw) => {
+                let contact: MessengerContact = serde_json::from_value(raw)
+                    .map_err(|e| CliError::Command(format!("Invalid contact response: {}", e)))?;
+                println!("✓ Contact added (keys verified via DHT record signature)");
+                println!("  Address: {}", contact.dark_address);
+                if !contact.display_name.is_empty() {
+                    println!("  Display name: {}", contact.display_name);
+                }
+                println!("  Peer ID: {}", contact.peer_id);
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Failed to add contact {}: {}", address, e);
+                Err(CliError::Command(format!("Failed to add contact {}: {}", address, e)))
+            }
+        }
+    }
+
+    /// Route and execute `messenger contacts remove`
+    pub async fn handle_messenger_contacts_remove(
+        &self,
+        rpc_port: u16,
+        address: &str,
+    ) -> Result<(), CliError> {
+        info!("Executing messenger contacts remove command for {}", address);
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(30));
+
+        match client.messenger_contacts_remove(address).await {
+            Ok(_) => {
+                println!("✓ Contact removed: {}", address);
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Failed to remove contact {}: {}", address, e);
+                Err(CliError::Command(format!(
+                    "Failed to remove contact {}: {}",
+                    address, e
+                )))
+            }
+        }
+    }
+
+    /// Route and execute `messenger contacts list`
+    pub async fn handle_messenger_contacts_list(
+        &self,
+        rpc_port: u16,
+        format: &str,
+    ) -> Result<(), CliError> {
+        info!("Executing messenger contacts list command");
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(30));
+
+        match client.messenger_contacts_list().await {
+            Ok(raw) => {
+                let contacts: Vec<MessengerContact> = serde_json::from_value(raw)
+                    .map_err(|e| CliError::Command(format!("Invalid contacts response: {}", e)))?;
+                if format == "json" {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&contacts)
+                            .map_err(|e| CliError::Command(format!("Failed to serialize: {}", e)))?
+                    );
+                } else if contacts.is_empty() {
+                    println!("No contacts");
+                } else {
+                    println!("Contacts ({}):", contacts.len());
+                    for contact in &contacts {
+                        let name = if contact.display_name.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", contact.display_name)
+                        };
+                        println!("  {}{}", contact.dark_address, name);
+                        println!("    Peer ID: {}", contact.peer_id);
+                        println!(
+                            "    Signing key: ML-DSA-65 (fingerprint {})",
+                            key_fingerprint(&contact.public_signing_key)
+                        );
+                        println!(
+                            "    KEM key: ML-KEM-768 ({} bytes)",
+                            contact.public_kem_key.len()
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Failed to list contacts: {}", e);
+                Err(CliError::Command(format!("Failed to list contacts: {}", e)))
+            }
+        }
+    }
+
+    /// Route and execute `messenger dark register`
+    pub async fn handle_messenger_dark_register(&self, rpc_port: u16) -> Result<(), CliError> {
+        info!("Executing messenger dark register command");
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(30));
+
+        match client.messenger_dark_register().await {
+            Ok(raw) => {
+                let status: MessengerDarkStatus = serde_json::from_value(raw)
+                    .map_err(|e| CliError::Command(format!("Invalid dark status response: {}", e)))?;
+                if status.registered {
+                    println!("✓ Dark address registered: {}", status.domain);
+                    if let Some(expires_at) = status.expires_at {
+                        println!("  Expires at: {}", expires_at);
+                    }
+                    println!("  Addresses: {}", status.addresses.len());
+                    Ok(())
+                } else {
+                    Err(CliError::Command(format!(
+                        "Registration reported not registered for {}",
+                        status.domain
+                    )))
+                }
+            }
+            Err(e) => {
+                warn!("Failed to register dark address: {}", e);
+                Err(CliError::Command(format!("Failed to register dark address: {}", e)))
+            }
+        }
+    }
+
+    /// Route and execute `messenger dark revoke`
+    pub async fn handle_messenger_dark_revoke(&self, rpc_port: u16) -> Result<(), CliError> {
+        info!("Executing messenger dark revoke command");
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(30));
+
+        match client.messenger_dark_revoke().await {
+            Ok(_) => {
+                println!("✓ Dark registration revoked");
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Failed to revoke dark registration: {}", e);
+                Err(CliError::Command(format!(
+                    "Failed to revoke dark registration: {}",
+                    e
+                )))
+            }
+        }
+    }
+
+    /// Route and execute `messenger dark check`
+    pub async fn handle_messenger_dark_check(
+        &self,
+        rpc_port: u16,
+        domain: &str,
+    ) -> Result<(), CliError> {
+        info!("Executing messenger dark check command for {}", domain);
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(30));
+
+        match client.messenger_dark_check(domain).await {
+            Ok(raw) => {
+                let result: MessengerDarkCheck = serde_json::from_value(raw)
+                    .map_err(|e| CliError::Command(format!("Invalid dark check response: {}", e)))?;
+                if result.found {
+                    println!("✓ {} is available", result.domain);
+                    println!("  Signature: verified");
+                    if let Some(peer_id) = &result.peer_id {
+                        println!("  Peer ID: {}", peer_id);
+                    }
+                    if let Some(fingerprint) = &result.signing_key_fingerprint {
+                        println!("  Signing key fingerprint: {}", fingerprint);
+                    }
+                    if let Some(kem_key_length) = result.kem_key_length {
+                        println!("  KEM key: ML-KEM-768 ({} bytes)", kem_key_length);
+                    }
+                    if let Some(expires_at) = result.expires_at {
+                        println!("  Expires at: {}", expires_at);
+                    }
+                    Ok(())
+                } else {
+                    Err(CliError::Command(format!("{} not found", result.domain)))
+                }
+            }
+            Err(e) => {
+                warn!("Failed to check dark domain {}: {}", domain, e);
+                Err(CliError::Command(format!(
+                    "Failed to check dark domain {}: {}",
+                    domain, e
+                )))
+            }
+        }
+    }
+
+    /// Route and execute `messenger dark status`
+    pub async fn handle_messenger_dark_status(&self, rpc_port: u16) -> Result<(), CliError> {
+        info!("Executing messenger dark status command");
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
+            .with_timeout(Duration::from_secs(30));
+
+        match client.messenger_dark_status().await {
+            Ok(raw) => {
+                let status: MessengerDarkStatus = serde_json::from_value(raw)
+                    .map_err(|e| CliError::Command(format!("Invalid dark status response: {}", e)))?;
+                println!("✓ Dark registration status");
+                println!("  Domain: {}", status.domain);
+                println!("  Registered: {}", if status.registered { "yes" } else { "no" });
+                if let Some(expires_at) = status.expires_at {
+                    println!("  Expires at: {}", expires_at);
+                }
+                println!("  Addresses: {}", status.addresses.len());
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Failed to get dark status: {}", e);
+                Err(CliError::Command(format!("Failed to get dark status: {}", e)))
+            }
+        }
     }
 
     // ===== HELPER METHODS =====

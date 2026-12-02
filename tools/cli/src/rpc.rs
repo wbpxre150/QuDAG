@@ -597,6 +597,100 @@ impl RpcClient {
         let result = self.send_request("validate_config", params).await?;
         Ok(serde_json::from_value(result)?)
     }
+
+    // ===== MESSENGER =====
+    // One method per `messenger_*` RPC dispatch arm on the node's RPC
+    // server (see qudag_protocol::rpc_server). Each returns the raw JSON
+    // result; the command layer shapes the output.
+
+    /// Messenger identity info; creates and persists the identity when
+    /// `name` is provided and none exists yet.
+    pub async fn messenger_identity(&self, name: Option<&str>) -> Result<serde_json::Value> {
+        let params = match name {
+            Some(name) => serde_json::json!({ "name": name }),
+            None => serde_json::Value::Null,
+        };
+        self.send_request("messenger_identity", params).await
+    }
+
+    /// Node + messenger status.
+    pub async fn messenger_status(&self) -> Result<serde_json::Value> {
+        self.send_request("messenger_status", serde_json::Value::Null)
+            .await
+    }
+
+    /// Send an end-to-end encrypted message to a dark address.
+    pub async fn messenger_send(&self, address: &str, message: &str) -> Result<serde_json::Value> {
+        let params = serde_json::json!({ "address": address, "text": message });
+        self.send_request("messenger_send", params).await
+    }
+
+    /// List inbox entries, oldest first.
+    pub async fn messenger_inbox(&self) -> Result<serde_json::Value> {
+        self.send_request("messenger_inbox", serde_json::Value::Null)
+            .await
+    }
+
+    /// Read and decrypt the 1-based inbox entry; marks it read.
+    pub async fn messenger_read(&self, index: usize) -> Result<serde_json::Value> {
+        let params = serde_json::json!({ "index": index });
+        self.send_request("messenger_read", params).await
+    }
+
+    /// DHT metrics tracked by the messenger.
+    pub async fn messenger_dht_metrics(&self) -> Result<serde_json::Value> {
+        self.send_request("messenger_dht_metrics", serde_json::Value::Null)
+            .await
+    }
+
+    /// Add a contact by resolving its dark address (signature verified).
+    pub async fn messenger_contacts_add(
+        &self,
+        address: &str,
+        display_name: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let params = match display_name {
+            Some(name) => serde_json::json!({ "address": address, "display_name": name }),
+            None => serde_json::json!({ "address": address }),
+        };
+        self.send_request("messenger_contacts_add", params).await
+    }
+
+    /// Remove a contact by dark address.
+    pub async fn messenger_contacts_remove(&self, address: &str) -> Result<serde_json::Value> {
+        let params = serde_json::json!({ "address": address });
+        self.send_request("messenger_contacts_remove", params).await
+    }
+
+    /// List all contacts.
+    pub async fn messenger_contacts_list(&self) -> Result<serde_json::Value> {
+        self.send_request("messenger_contacts_list", serde_json::Value::Null)
+            .await
+    }
+
+    /// Register the node's identity under its dark address.
+    pub async fn messenger_dark_register(&self) -> Result<serde_json::Value> {
+        self.send_request("messenger_dark_register", serde_json::Value::Null)
+            .await
+    }
+
+    /// Revoke the node's dark registration.
+    pub async fn messenger_dark_revoke(&self) -> Result<serde_json::Value> {
+        self.send_request("messenger_dark_revoke", serde_json::Value::Null)
+            .await
+    }
+
+    /// Check whether a dark domain resolves to a verified record.
+    pub async fn messenger_dark_check(&self, domain: &str) -> Result<serde_json::Value> {
+        let params = serde_json::json!({ "domain": domain });
+        self.send_request("messenger_dark_check", params).await
+    }
+
+    /// The node's own dark registration status.
+    pub async fn messenger_dark_status(&self) -> Result<serde_json::Value> {
+        self.send_request("messenger_dark_status", serde_json::Value::Null)
+            .await
+    }
 }
 
 /// Check if node is running

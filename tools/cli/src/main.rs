@@ -244,6 +244,16 @@ enum Commands {
         #[command(subcommand)]
         command: ExchangeCommands,
     },
+
+    /// End-to-end encrypted messaging commands (talk to the node over JSON-RPC)
+    Messenger {
+        #[command(subcommand)]
+        command: MessengerCommands,
+        /// Node JSON-RPC port (accepted after the subcommand as well,
+        /// e.g. `qudag messenger identity --rpc-port 19090`)
+        #[arg(long, default_value_t = 9090, global = true)]
+        rpc_port: u16,
+    },
 }
 
 #[derive(Subcommand)]
@@ -324,6 +334,108 @@ enum NetworkCommands {
 
     /// Run network tests
     Test,
+}
+
+/// End-to-end encrypted messaging subcommands (`qudag messenger …`).
+#[derive(Debug, Subcommand)]
+enum MessengerCommands {
+    /// Show (or create with --name) the node's messenger identity
+    Identity {
+        /// Identity name; becomes the dark address "<name>.dark"
+        #[arg(long)]
+        name: Option<String>,
+        /// Output format (text, json)
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+
+    /// Show node and messenger status
+    Status {
+        /// Output format (text, json)
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+
+    /// Send an end-to-end encrypted message to a dark address
+    Send {
+        /// Recipient dark address (e.g. bob.dark)
+        address: String,
+        /// Message plaintext
+        message: String,
+    },
+
+    /// List inbox messages
+    Inbox {
+        /// Output format (text, json)
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+
+    /// Read (decrypt) an inbox message by 1-based index
+    Read {
+        /// 1-based inbox index
+        index: usize,
+    },
+
+    /// Show DHT metrics tracked by the messenger
+    DhtMetrics,
+
+    /// Manage contacts (resolved, signature-verified keys)
+    Contacts {
+        #[command(subcommand)]
+        command: ContactsCommands,
+    },
+
+    /// Manage the node's dark domain registration
+    Dark {
+        #[command(subcommand)]
+        command: DarkCommands,
+    },
+}
+
+/// Contact management subcommands for `qudag messenger contacts`
+#[derive(Debug, Subcommand)]
+enum ContactsCommands {
+    /// Add a contact by resolving its dark address (keys verified)
+    Add {
+        /// Dark address (e.g. bob.dark)
+        address: String,
+        /// Display name
+        #[arg(long)]
+        name: Option<String>,
+    },
+
+    /// Remove a contact by dark address
+    Remove {
+        /// Dark address (e.g. bob.dark)
+        address: String,
+    },
+
+    /// List all contacts
+    List {
+        /// Output format (text, json)
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+}
+
+/// Dark-domain subcommands for `qudag messenger dark`
+#[derive(Debug, Subcommand)]
+enum DarkCommands {
+    /// Register the node's identity under its dark address
+    Register,
+
+    /// Revoke the node's dark registration
+    Revoke,
+
+    /// Check whether a dark domain resolves to a verified record
+    Check {
+        /// Domain to check (e.g. alice.dark)
+        domain: String,
+    },
+
+    /// Show the node's own dark registration status
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -1096,6 +1208,106 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(e) => {
                         eprintln!("Error running network test: {}", e);
                         std::process::exit(1);
+                    }
+                },
+            }
+        }
+
+        Commands::Messenger { command, rpc_port } => {
+            // Create a new CommandRouter instance for messenger commands
+            let router = qudag_cli::CommandRouter::new();
+
+            match command {
+                MessengerCommands::Identity { name, format } => {
+                    if let Err(e) = router
+                        .handle_messenger_identity(rpc_port, name.as_deref(), &format)
+                        .await
+                    {
+                        eprintln!("✗ {}", e);
+                        std::process::exit(1);
+                    }
+                }
+                MessengerCommands::Status { format } => {
+                    if let Err(e) = router.handle_messenger_status(rpc_port, &format).await {
+                        eprintln!("✗ {}", e);
+                        std::process::exit(1);
+                    }
+                }
+                MessengerCommands::Send { address, message } => {
+                    if let Err(e) = router.handle_messenger_send(rpc_port, &address, &message).await
+                    {
+                        eprintln!("✗ {}", e);
+                        std::process::exit(1);
+                    }
+                }
+                MessengerCommands::Inbox { format } => {
+                    if let Err(e) = router.handle_messenger_inbox(rpc_port, &format).await {
+                        eprintln!("✗ {}", e);
+                        std::process::exit(1);
+                    }
+                }
+                MessengerCommands::Read { index } => {
+                    if let Err(e) = router.handle_messenger_read(rpc_port, index).await {
+                        eprintln!("✗ {}", e);
+                        std::process::exit(1);
+                    }
+                }
+                MessengerCommands::DhtMetrics => {
+                    if let Err(e) = router.handle_messenger_dht_metrics(rpc_port).await {
+                        eprintln!("✗ {}", e);
+                        std::process::exit(1);
+                    }
+                }
+                MessengerCommands::Contacts { command } => match command {
+                    ContactsCommands::Add { address, name } => {
+                        if let Err(e) = router
+                            .handle_messenger_contacts_add(rpc_port, &address, name.as_deref())
+                            .await
+                        {
+                            eprintln!("✗ {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                    ContactsCommands::Remove { address } => {
+                        if let Err(e) =
+                            router.handle_messenger_contacts_remove(rpc_port, &address).await
+                        {
+                            eprintln!("✗ {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                    ContactsCommands::List { format } => {
+                        if let Err(e) = router.handle_messenger_contacts_list(rpc_port, &format).await
+                        {
+                            eprintln!("✗ {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                },
+                MessengerCommands::Dark { command } => match command {
+                    DarkCommands::Register => {
+                        if let Err(e) = router.handle_messenger_dark_register(rpc_port).await {
+                            eprintln!("✗ {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                    DarkCommands::Revoke => {
+                        if let Err(e) = router.handle_messenger_dark_revoke(rpc_port).await {
+                            eprintln!("✗ {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                    DarkCommands::Check { domain } => {
+                        if let Err(e) = router.handle_messenger_dark_check(rpc_port, &domain).await {
+                            eprintln!("✗ {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                    DarkCommands::Status => {
+                        if let Err(e) = router.handle_messenger_dark_status(rpc_port).await {
+                            eprintln!("✗ {}", e);
+                            std::process::exit(1);
+                        }
                     }
                 },
             }
@@ -2446,4 +2658,183 @@ async fn stop_node_via_rpc(force: bool) -> Result<(), Box<dyn std::error::Error>
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod messenger_cli_tests {
+    use super::*;
+
+    fn parse_messenger(args: &[&str]) -> (MessengerCommands, u16) {
+        let cli = Cli::try_parse_from(args).expect("command line should parse");
+        match cli.command {
+            Commands::Messenger { command, rpc_port } => (command, rpc_port),
+            _ => panic!("expected messenger command"),
+        }
+    }
+
+    #[test]
+    fn messenger_identity_defaults() {
+        let (command, rpc_port) = parse_messenger(&["qudag", "messenger", "identity"]);
+        assert_eq!(rpc_port, 9090, "messenger commands default to RPC port 9090");
+        match command {
+            MessengerCommands::Identity { name, format } => {
+                assert!(name.is_none());
+                assert_eq!(format, "text");
+            }
+            other => panic!("expected identity, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn messenger_identity_with_name_and_port() {
+        let (command, rpc_port) = parse_messenger(&[
+            "qudag",
+            "messenger",
+            "identity",
+            "--name",
+            "alice",
+            "--rpc-port",
+            "19090",
+        ]);
+        assert_eq!(rpc_port, 19090);
+        match command {
+            MessengerCommands::Identity { name, .. } => assert_eq!(name.as_deref(), Some("alice")),
+            other => panic!("expected identity, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn messenger_identity_json_format() {
+        let (command, _) =
+            parse_messenger(&["qudag", "messenger", "identity", "--format", "json"]);
+        match command {
+            MessengerCommands::Identity { format, .. } => assert_eq!(format, "json"),
+            other => panic!("expected identity, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn messenger_status() {
+        let (command, rpc_port) = parse_messenger(&["qudag", "messenger", "status"]);
+        assert_eq!(rpc_port, 9090);
+        assert!(matches!(command, MessengerCommands::Status { .. }));
+    }
+
+    #[test]
+    fn messenger_send() {
+        let (command, _) =
+            parse_messenger(&["qudag", "messenger", "send", "bob.dark", "hello from A"]);
+        match command {
+            MessengerCommands::Send { address, message } => {
+                assert_eq!(address, "bob.dark");
+                assert_eq!(message, "hello from A");
+            }
+            other => panic!("expected send, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn messenger_inbox() {
+        let (command, _) = parse_messenger(&["qudag", "messenger", "inbox"]);
+        assert!(matches!(command, MessengerCommands::Inbox { .. }));
+    }
+
+    #[test]
+    fn messenger_read() {
+        let (command, _) = parse_messenger(&["qudag", "messenger", "read", "3"]);
+        match command {
+            MessengerCommands::Read { index } => assert_eq!(index, 3),
+            other => panic!("expected read, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn messenger_dht_metrics() {
+        let (command, _) = parse_messenger(&["qudag", "messenger", "dht-metrics"]);
+        assert!(matches!(command, MessengerCommands::DhtMetrics));
+    }
+
+    #[test]
+    fn messenger_contacts_add() {
+        let (command, _) =
+            parse_messenger(&["qudag", "messenger", "contacts", "add", "bob.dark", "--name", "Bob"]);
+        match command {
+            MessengerCommands::Contacts { command } => match command {
+                ContactsCommands::Add { address, name } => {
+                    assert_eq!(address, "bob.dark");
+                    assert_eq!(name.as_deref(), Some("Bob"));
+                }
+                other => panic!("expected contacts add, got {:?}", other),
+            },
+            other => panic!("expected contacts, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn messenger_contacts_remove() {
+        let (command, _) = parse_messenger(&["qudag", "messenger", "contacts", "remove", "bob.dark"]);
+        match command {
+            MessengerCommands::Contacts { command } => match command {
+                ContactsCommands::Remove { address } => assert_eq!(address, "bob.dark"),
+                other => panic!("expected contacts remove, got {:?}", other),
+            },
+            other => panic!("expected contacts, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn messenger_contacts_list() {
+        let (command, _) = parse_messenger(&["qudag", "messenger", "contacts", "list"]);
+        assert!(matches!(
+            command,
+            MessengerCommands::Contacts {
+                command: ContactsCommands::List { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn messenger_dark_register() {
+        let (command, _) = parse_messenger(&["qudag", "messenger", "dark", "register"]);
+        assert!(matches!(
+            command,
+            MessengerCommands::Dark {
+                command: DarkCommands::Register
+            }
+        ));
+    }
+
+    #[test]
+    fn messenger_dark_revoke() {
+        let (command, _) = parse_messenger(&["qudag", "messenger", "dark", "revoke"]);
+        assert!(matches!(
+            command,
+            MessengerCommands::Dark {
+                command: DarkCommands::Revoke
+            }
+        ));
+    }
+
+    #[test]
+    fn messenger_dark_check() {
+        let (command, _) =
+            parse_messenger(&["qudag", "messenger", "dark", "check", "alice.dark"]);
+        match command {
+            MessengerCommands::Dark {
+                command: DarkCommands::Check { domain },
+            } => assert_eq!(domain, "alice.dark"),
+            other => panic!("expected dark check, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn messenger_dark_status() {
+        let (command, _) = parse_messenger(&["qudag", "messenger", "dark", "status"]);
+        assert!(matches!(
+            command,
+            MessengerCommands::Dark {
+                command: DarkCommands::Status
+            }
+        ));
+    }
 }
