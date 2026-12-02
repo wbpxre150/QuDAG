@@ -773,8 +773,10 @@ impl CommandRouter {
 
         // Fallback to RPC client method
         let port = port.unwrap_or(8000);
-        let client =
-            RpcClient::new_tcp("127.0.0.1".to_string(), port).with_timeout(Duration::from_secs(30));
+        // Non-idempotent: a retried `add_peer` can double-register the peer.
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), port)
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.add_peer(address.clone()).await {
             Ok(message) => {
@@ -835,8 +837,11 @@ impl CommandRouter {
 
         // Fallback to RPC client method
         let port = port.unwrap_or(8000);
-        let client =
-            RpcClient::new_tcp("127.0.0.1".to_string(), port).with_timeout(Duration::from_secs(30));
+        // Non-idempotent: a retried `remove_peer` reports failure for work the
+        // first attempt already did.
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), port)
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.remove_peer(peer_id.clone()).await {
             Ok(message) => {
@@ -1011,8 +1016,11 @@ impl CommandRouter {
 
         // Fallback to RPC client method
         let port = port.unwrap_or(8000);
-        let client =
-            RpcClient::new_tcp("127.0.0.1".to_string(), port).with_timeout(Duration::from_secs(30));
+        // Non-idempotent: a retried `ban_peer` reports failure for work the
+        // first attempt already did.
+        let client = RpcClient::new_tcp("127.0.0.1".to_string(), port)
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.ban_peer(peer_id.clone()).await {
             Ok(message) => {
