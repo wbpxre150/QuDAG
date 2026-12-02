@@ -81,6 +81,13 @@ pub enum MessengerError {
     #[error("no messenger identity: create one with `qudag messenger identity --name <name>`")]
     NoIdentity,
 
+    /// The domain is already registered under a different identity key. The
+    /// record is cryptographically owned by that key (the DHT record
+    /// validator rejects different-key rebinding on every replica), so the
+    /// node cannot rebind it.
+    #[error("domain {domain} is registered under a different identity key; choose another name or wait for the record TTL to expire")]
+    DomainKeyMismatch { domain: String },
+
     /// Dark domain resolver failure (registration, lookup, revocation).
     #[error("dark domain error: {0}")]
     Dark(DarkResolverError),

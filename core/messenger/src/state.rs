@@ -18,7 +18,7 @@ use qudag_crypto::MlDsaPublicKey;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use qudag_network::dark_resolver::{DarkAddress, DarkResolver};
+use qudag_network::dark_resolver::{DarkAddress, DarkResolver, DarkResolverError};
 use qudag_network::onion::cells::MAX_MESSAGE_SIZE;
 use qudag_network::{
     is_relay_peerid, NetworkAddress, P2PDhtAdapter, P2PHandle, PeerId as NetworkPeerId,
@@ -68,6 +68,10 @@ pub struct DarkStatus {
     pub expires_at: Option<u64>,
     /// Addresses of the current record, if registered.
     pub addresses: Vec<NetworkAddress>,
+    /// Whether the most recent `dark register` found the domain already
+    /// registered under this identity (in-process re-registration).
+    #[serde(default)]
+    pub already: bool,
 }
 
 /// DHT and circuit counters tracked by the messenger (surfaced by
@@ -352,6 +356,12 @@ impl MessengerState {
         self.inbox.identity()
     }
 
+    /// Replace the in-memory identity (persisted-identity rotation; also
+    /// used by tests exercising identity replacement).
+    pub fn set_identity(&self, identity: Arc<IdentityStore>) {
+        self.inbox.set_identity(identity);
+    }
+
     /// The node's P2P handle.
     pub fn p2p(&self) -> &Arc<P2PHandle> {
         &self.p2p
@@ -377,30 +387,64 @@ impl MessengerState {
     /// The published record carries the identity's persistent ML-DSA
     /// signing key and ML-KEM public key, signed by that keypair, plus the
     /// node's live libp2p PeerId and listener addresses.
-    pub async fn register_dark(&self) -> Result<DarkAddress> {
+    ///
+    /// Idempotent in-process: when the domain is already registered under
+    /// this identity's signing key, the existing registration is returned
+    /// with `already = true` (no re-publish). A domain registered under a
+    /// different signing key is an error
+    /// ([`MessengerError::DomainKeyMismatch`]) — the record is
+    /// cryptographically owned by that key, and the DHT record validator
+    /// rejects different-key rebinding on every replica.
+    ///
+    /// Returns the dark address and whether it was already registered.
+    pub async fn register_dark(&self) -> Result<(DarkAddress, bool)> {
         let identity = self.inbox.identity().ok_or(MessengerError::NoIdentity)?;
 
         let addresses = self.listen_addresses().await;
         let local_peer_id = self.p2p.local_peer_id().await;
 
-        let dark = self
-            .resolver
-            .register_domain_with_keys(
-                identity.signing_keypair(),
-                identity.identity().kem_public_key.clone(),
-                identity.dark_address(),
-                addresses,
-                None,
-                DARK_TTL_SECS,
-                Self::network_peer_id(&local_peer_id),
-                local_peer_id.to_bytes(),
-            )
-            .map_err(MessengerError::Dark)?;
+        let dark = match self.resolver.register_domain_with_keys(
+            identity.signing_keypair(),
+            identity.identity().kem_public_key.clone(),
+            identity.dark_address(),
+            addresses,
+            None,
+            DARK_TTL_SECS,
+            Self::network_peer_id(&local_peer_id),
+            local_peer_id.to_bytes(),
+        ) {
+            Ok(dark) => dark,
+            Err(DarkResolverError::DomainExists) => {
+                // In-process re-registration: the local cache holds the
+                // domain. Compare the stored record's signing key with the
+                // identity's.
+                let stored = self
+                    .resolver
+                    .lookup_domain(identity.dark_address())
+                    .map_err(MessengerError::Dark)?;
+                let identity_key = identity.signing_keypair().public_key().to_vec();
+                if stored.signing_public_key != identity_key {
+                    return Err(MessengerError::DomainKeyMismatch {
+                        domain: identity.dark_address().to_string(),
+                    });
+                }
+                // Same identity: the domain is already registered; derive
+                // the dark address exactly as register_domain_with_keys did.
+                let name = identity
+                    .dark_address()
+                    .strip_suffix(".dark")
+                    .unwrap_or(identity.dark_address());
+                let dark = DarkResolver::generate_dark_address(&identity_key, Some(name))
+                    .map_err(MessengerError::Dark)?;
+                return Ok((dark, true));
+            }
+            Err(e) => return Err(MessengerError::Dark(e)),
+        };
         self.dht_counters
             .lock()
             .expect("dht counters poisoned")
             .domains_registered += 1;
-        Ok(dark)
+        Ok((dark, false))
     }
 
     /// Resolve a dark domain through the DHT, enforcing the record's
@@ -444,6 +488,7 @@ impl MessengerState {
             registered: record.is_some(),
             expires_at: record.as_ref().map(|r| r.expires_at),
             addresses: record.map(|r| r.addresses).unwrap_or_default(),
+            already: false,
         })
     }
 
@@ -605,6 +650,16 @@ fn multiaddr_to_network_address(multiaddr: &Multiaddr) -> Option<NetworkAddress>
     }
 }
 
+/// Parse a contact's stored multiaddr strings into network addresses;
+/// entries that do not parse to an IP + TCP port are skipped.
+fn contact_addresses_to_network(addresses: &[String]) -> Vec<NetworkAddress> {
+    addresses
+        .iter()
+        .filter_map(|s| s.parse::<Multiaddr>().ok())
+        .filter_map(|ma| multiaddr_to_network_address(&ma))
+        .collect()
+}
+
 /// Build a `/ip4|ip6/.../tcp/...` multiaddr from a [`NetworkAddress`].
 fn network_address_to_multiaddr(address: &NetworkAddress) -> Multiaddr {
     let mut multiaddr = Multiaddr::from(address.ip);
@@ -672,6 +727,17 @@ impl MessengerRpc for MessengerState {
                 let kem_pk = contact.get_kem_key()?;
                 let target = PeerId::from_str(&contact.peer_id)
                     .map_err(|e| MessengerRpcError::Other(format!("invalid contact peer id: {e}")))?;
+                // Prime the directory from the contact's stored addresses so
+                // the send survives kad dropping the A<->B connection.
+                let stored = contact_addresses_to_network(&contact.addresses);
+                let primed = !stored.is_empty()
+                    && self.ensure_peer_in_directory(&target, &stored).await.is_ok();
+                if !primed {
+                    // Stored list empty or priming failed: fall back to a
+                    // fresh DHT resolve.
+                    let record = self.resolve(address).await?;
+                    self.ensure_peer_in_directory(&target, &record.addresses).await?;
+                }
                 (kem_pk, target)
             }
             None => {
@@ -763,12 +829,18 @@ impl MessengerRpc for MessengerState {
         let record = self.resolve(address).await?;
         let peer_id = PeerId::from_bytes(&record.app_peer_id)
             .map_err(|e| MessengerRpcError::Other(format!("invalid record peer id: {e}")))?;
+        let addresses = record
+            .addresses
+            .iter()
+            .map(|a| network_address_to_multiaddr(a).to_string())
+            .collect();
         let contact = Contact::new(
             address.to_string(),
             display_name.unwrap_or_else(|| address.to_string()),
             peer_id.to_base58(),
             record.signing_public_key,
             record.kem_public_key,
+            addresses,
         );
         self.contacts().add(contact.clone()).await?;
         Ok(contact)
@@ -793,10 +865,13 @@ impl MessengerRpc for MessengerState {
     }
 
     async fn dark_register(&self) -> std::result::Result<DarkStatus, MessengerRpcError> {
-        self.register_dark().await?;
-        self.dark_status()
+        let (_, already) = self.register_dark().await?;
+        let mut status = self
+            .dark_status()
             .await
-            .ok_or(MessengerRpcError::Domain(MessengerError::NoIdentity))
+            .ok_or(MessengerRpcError::Domain(MessengerError::NoIdentity))?;
+        status.already = already;
+        Ok(status)
     }
 
     async fn dark_revoke(&self) -> std::result::Result<(), MessengerRpcError> {

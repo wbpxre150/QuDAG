@@ -255,6 +255,16 @@ impl RpcClient {
         self
     }
 
+    /// Set the number of retry attempts (minimum one).
+    ///
+    /// Non-idempotent messenger calls (send, dark register) must use a
+    /// single attempt so a transport hiccup cannot double-deliver a message
+    /// or turn a successful call into a reported failure.
+    pub fn with_retry_attempts(mut self, attempts: usize) -> Self {
+        self.retry_attempts = attempts.max(1) as u32;
+        self
+    }
+
     /// Enable connection pooling
     pub fn with_pool(mut self, max_connections: usize) -> Self {
         self.pool = Some(ConnectionPool {

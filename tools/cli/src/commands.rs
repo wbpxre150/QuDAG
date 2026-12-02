@@ -563,6 +563,8 @@ struct MessengerDarkStatus {
     registered: bool,
     expires_at: Option<u64>,
     addresses: Vec<serde_json::Value>,
+    #[serde(default)]
+    already: bool,
 }
 
 /// Result of the `messenger_dark_check` RPC.
@@ -1805,7 +1807,8 @@ impl CommandRouter {
     ) -> Result<(), CliError> {
         info!("Executing messenger identity command");
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(30));
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.messenger_identity(name).await {
             Ok(raw) => {
@@ -1848,7 +1851,8 @@ impl CommandRouter {
     ) -> Result<(), CliError> {
         info!("Executing messenger status command");
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(30));
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.messenger_status().await {
             Ok(raw) => {
@@ -1897,7 +1901,8 @@ impl CommandRouter {
     ) -> Result<(), CliError> {
         info!("Executing messenger send command to {}", address);
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(60));
+            .with_timeout(Duration::from_secs(60))
+            .with_retry_attempts(1);
 
         match client.messenger_send(address, message).await {
             Ok(raw) => {
@@ -1930,7 +1935,8 @@ impl CommandRouter {
     ) -> Result<(), CliError> {
         info!("Executing messenger inbox command");
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(30));
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.messenger_inbox().await {
             Ok(raw) => {
@@ -1970,7 +1976,8 @@ impl CommandRouter {
     pub async fn handle_messenger_read(&self, rpc_port: u16, index: usize) -> Result<(), CliError> {
         info!("Executing messenger read command for index {}", index);
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(30));
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.messenger_read(index).await {
             Ok(raw) => {
@@ -1993,7 +2000,8 @@ impl CommandRouter {
     pub async fn handle_messenger_dht_metrics(&self, rpc_port: u16) -> Result<(), CliError> {
         info!("Executing messenger dht-metrics command");
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(30));
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.messenger_dht_metrics().await {
             Ok(raw) => {
@@ -2031,7 +2039,8 @@ impl CommandRouter {
     ) -> Result<(), CliError> {
         info!("Executing messenger contacts add command for {}", address);
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(30));
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.messenger_contacts_add(address, display_name).await {
             Ok(raw) => {
@@ -2060,7 +2069,8 @@ impl CommandRouter {
     ) -> Result<(), CliError> {
         info!("Executing messenger contacts remove command for {}", address);
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(30));
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.messenger_contacts_remove(address).await {
             Ok(_) => {
@@ -2085,7 +2095,8 @@ impl CommandRouter {
     ) -> Result<(), CliError> {
         info!("Executing messenger contacts list command");
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(30));
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.messenger_contacts_list().await {
             Ok(raw) => {
@@ -2132,14 +2143,19 @@ impl CommandRouter {
     pub async fn handle_messenger_dark_register(&self, rpc_port: u16) -> Result<(), CliError> {
         info!("Executing messenger dark register command");
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(30));
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.messenger_dark_register().await {
             Ok(raw) => {
                 let status: MessengerDarkStatus = serde_json::from_value(raw)
                     .map_err(|e| CliError::Command(format!("Invalid dark status response: {}", e)))?;
                 if status.registered {
-                    println!("✓ Dark address registered: {}", status.domain);
+                    if status.already {
+                        println!("✓ already registered: {}", status.domain);
+                    } else {
+                        println!("✓ Dark address registered: {}", status.domain);
+                    }
                     if let Some(expires_at) = status.expires_at {
                         println!("  Expires at: {}", expires_at);
                     }
@@ -2163,7 +2179,8 @@ impl CommandRouter {
     pub async fn handle_messenger_dark_revoke(&self, rpc_port: u16) -> Result<(), CliError> {
         info!("Executing messenger dark revoke command");
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(30));
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.messenger_dark_revoke().await {
             Ok(_) => {
@@ -2188,14 +2205,15 @@ impl CommandRouter {
     ) -> Result<(), CliError> {
         info!("Executing messenger dark check command for {}", domain);
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(30));
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.messenger_dark_check(domain).await {
             Ok(raw) => {
                 let result: MessengerDarkCheck = serde_json::from_value(raw)
                     .map_err(|e| CliError::Command(format!("Invalid dark check response: {}", e)))?;
                 if result.found {
-                    println!("✓ {} is available", result.domain);
+                    println!("✓ {} is registered", result.domain);
                     println!("  Signature: verified");
                     if let Some(peer_id) = &result.peer_id {
                         println!("  Peer ID: {}", peer_id);
@@ -2228,7 +2246,8 @@ impl CommandRouter {
     pub async fn handle_messenger_dark_status(&self, rpc_port: u16) -> Result<(), CliError> {
         info!("Executing messenger dark status command");
         let client = RpcClient::new_tcp("127.0.0.1".to_string(), rpc_port)
-            .with_timeout(Duration::from_secs(30));
+            .with_timeout(Duration::from_secs(30))
+            .with_retry_attempts(1);
 
         match client.messenger_dark_status().await {
             Ok(raw) => {

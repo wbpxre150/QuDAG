@@ -29,6 +29,12 @@ pub struct Contact {
     pub public_signing_key: Vec<u8>,
     /// ML-KEM public key bytes (1184), for encryption.
     pub public_kem_key: Vec<u8>,
+    /// Advertised network addresses as multiaddr strings (e.g.
+    /// `/ip4/1.2.3.4/tcp/5678`), captured from the resolved DHT record at
+    /// `contacts add`. Used to prime the onion directory when sending to
+    /// the contact. Empty for contacts stored before this field existed.
+    #[serde(default)]
+    pub addresses: Vec<String>,
     /// Reputation score (0.0 - 1.0).
     pub reputation: f64,
     /// When the contact was first added, epoch seconds.
@@ -45,6 +51,7 @@ impl Contact {
         peer_id: String,
         public_signing_key: Vec<u8>,
         public_kem_key: Vec<u8>,
+        addresses: Vec<String>,
     ) -> Self {
         Self {
             dark_address,
@@ -52,6 +59,7 @@ impl Contact {
             peer_id,
             public_signing_key,
             public_kem_key,
+            addresses,
             reputation: 0.5,
             first_contact: epoch_secs(),
             last_seen: None,
@@ -167,7 +175,29 @@ mod tests {
             "peer-id".to_string(),
             kp.public_key().to_vec(),
             kem_pk.as_bytes().to_vec(),
+            vec![],
         )
+    }
+
+    #[test]
+    fn contact_deserializes_without_addresses_field() {
+        // Old contact files predate the `addresses` field: they must still
+        // load, defaulting to an empty address list.
+        let mut rng = rand::thread_rng();
+        let kp = MlDsaKeyPair::generate(&mut rng).expect("ml-dsa");
+        let (kem_pk, _kem_sk) = MlKem768::keygen().expect("ml-kem");
+        let json = serde_json::json!({
+            "dark_address": "old.dark",
+            "display_name": "Old",
+            "peer_id": "peer-id",
+            "public_signing_key": kp.public_key().to_vec(),
+            "public_kem_key": kem_pk.as_bytes().to_vec(),
+            "reputation": 0.5,
+            "first_contact": 123,
+            "last_seen": null,
+        });
+        let contact: Contact = serde_json::from_value(json).expect("deserialize old format");
+        assert!(contact.addresses.is_empty());
     }
 
     #[tokio::test]

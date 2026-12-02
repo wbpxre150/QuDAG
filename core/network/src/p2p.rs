@@ -677,8 +677,8 @@ impl P2PHandle {
     /// Build a circuit over onion cells whose exit is the target peer (Phase 3b).
     ///
     /// Intermediates are picked from the live directory (relay-prefixed peers
-    /// first); the target must already be in the directory (prime it with
-    /// `CircuitBuilder::ensure_peer_in_directory`).
+    /// first); the target must already be in the directory (prime it first by
+    /// dialing its advertised addresses).
     pub async fn build_onion_circuit_to_peer(
         &self,
         target: LibP2PPeerId,

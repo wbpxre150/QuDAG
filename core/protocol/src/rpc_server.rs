@@ -1599,6 +1599,7 @@ mod messenger_rpc_tests {
             "16Uiu2Hps".to_string(),
             vec![1; 1952],
             vec![2; 1184],
+            vec![],
         )
     }
 
@@ -1710,6 +1711,7 @@ mod messenger_rpc_tests {
                 registered: true,
                 expires_at: None,
                 addresses: vec![],
+                already: false,
             })
         }
 
@@ -1737,6 +1739,7 @@ mod messenger_rpc_tests {
                 registered: false,
                 expires_at: None,
                 addresses: vec![],
+                already: false,
             })
         }
     }

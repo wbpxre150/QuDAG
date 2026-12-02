@@ -17,7 +17,6 @@ use super::cells::{
 };
 use crate::node_role::is_relay_peerid;
 use crate::p2p::P2PHandle;
-use libp2p::Multiaddr;
 use libp2p::PeerId as LibP2PPeerId;
 use qudag_crypto::kem::Ciphertext;
 use qudag_crypto::ml_kem::MlKem768;
@@ -135,7 +134,8 @@ impl CircuitBuilder {
     /// Intermediates are picked from the live directory (same freshness
     /// filter as [`Self::build_circuit`]), relay-prefixed peers first,
     /// excluding the target and the local peer. The target must already be
-    /// in the directory (prime it with [`Self::ensure_peer_in_directory`]).
+    /// in the directory (prime it first by dialing its advertised
+    /// addresses).
     /// The CREATE/EXTEND/activate flow and the rate-limit/capacity
     /// bookkeeping are identical to [`Self::build_circuit`].
     pub async fn build_circuit_to_peer(
@@ -156,7 +156,7 @@ impl CircuitBuilder {
         let nodes = self.directory.nodes().await;
         if !nodes.iter().any(|n| n.id == target_bytes) {
             return Err(OnionError::RouteError(format!(
-                "target peer {} is not in the onion directory; prime it first with ensure_peer_in_directory",
+                "target peer {} is not in the onion directory; prime it first by dialing its advertised addresses",
                 target
             )));
         }
@@ -197,47 +197,6 @@ impl CircuitBuilder {
         hops.push(target_bytes);
 
         self.build_circuit_with_hops(hops).await
-    }
-
-    /// Prime `target` in the live onion directory.
-    ///
-    /// The directory is only fed by the `QuDagRequest::OnionKey` exchange on
-    /// connect, so each advertised address is added to the Kademlia table and
-    /// dialed, then the directory is polled until the target appears (bounded
-    /// 10 s wait).
-    pub async fn ensure_peer_in_directory(
-        &self,
-        target: &LibP2PPeerId,
-        addresses: &[Multiaddr],
-    ) -> Result<(), OnionError> {
-        for addr in addresses {
-            if let Err(e) = self.p2p_handle.add_address(*target, addr.clone()).await {
-                warn!("ensure_peer_in_directory: add_address failed for {}: {e}", target);
-            }
-            if let Err(e) = self.p2p_handle.dial(addr.clone()).await {
-                warn!("ensure_peer_in_directory: dial failed for {}: {e}", addr);
-            }
-        }
-
-        let target_bytes = target.to_bytes();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let ids = self
-                .p2p_handle
-                .directory_node_ids()
-                .await
-                .map_err(|e| OnionError::RouteError(format!("failed to read directory: {e}")))?;
-            if ids.contains(&target_bytes) {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(OnionError::RouteError(format!(
-                    "target peer {} did not appear in the onion directory within 10 s",
-                    target
-                )));
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
     }
 
     /// Register, build (CREATE/EXTEND per hop) and activate a circuit for an

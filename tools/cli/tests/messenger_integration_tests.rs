@@ -94,6 +94,7 @@ impl MessengerRpc for StubMessenger {
             "12D3KooStubContact".to_string(),
             vec![0u8; 1952],
             vec![0u8; 1184],
+            vec![],
         ))
     }
 
@@ -120,6 +121,7 @@ impl MessengerRpc for StubMessenger {
             registered: true,
             expires_at: Some(9999999999),
             addresses: vec![],
+            already: false,
         })
     }
 
@@ -144,6 +146,7 @@ impl MessengerRpc for StubMessenger {
             registered: true,
             expires_at: Some(9999999999),
             addresses: vec![],
+            already: false,
         })
     }
 }

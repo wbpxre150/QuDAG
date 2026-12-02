@@ -44,6 +44,7 @@ async fn add_contact(store: &ContactStore, other: &IdentityStore) {
             test_peer_id(),
             other.identity().signing_public_key.clone(),
             other.identity().kem_public_key.clone(),
+            vec![],
         ))
         .await
         .expect("add contact");
