@@ -36,7 +36,8 @@ pub struct Message {
     pub content: Vec<u8>,
     /// Message timestamp, epoch seconds.
     pub timestamp: i64,
-    /// ML-DSA signature over `content`.
+    /// ML-DSA signature over [`Message::signing_input`] (the length-prefixed
+    /// canonical tuple above), not over `content` alone.
     pub signature: Vec<u8>,
     /// Whether the message has been read (inbox only).
     #[serde(default)]

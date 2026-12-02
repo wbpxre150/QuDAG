@@ -18,7 +18,9 @@ use qudag_crypto::MlDsaPublicKey;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use qudag_network::dark_resolver::{DarkAddress, DarkResolver, DarkResolverError};
+use qudag_network::dark_resolver::{
+    DarkAddress, DarkResolver, DarkResolverError, ExistingRegistration,
+};
 use qudag_network::onion::cells::MAX_MESSAGE_SIZE;
 use qudag_network::{
     is_relay_peerid, NetworkAddress, P2PDhtAdapter, P2PHandle, PeerId as NetworkPeerId,
@@ -92,6 +94,21 @@ struct DhtCounters {
 /// ([`MessengerState::spawn_incoming_worker`]).
 pub const INCOMING_CHANNEL_CAPACITY: usize = 256;
 
+/// Maximum number of inbound messages processed concurrently by the delivery
+/// worker ([`MessengerState::spawn_incoming_worker`]).
+///
+/// Bounds the per-message work (each unknown sender costs a DHT lookup)
+/// without serializing the queue, so one slow lookup cannot hold up the
+/// messages behind it.
+pub const INCOMING_CONCURRENCY: usize = 4;
+
+/// Callback recording a resolve outcome (`domain`, `found`).
+///
+/// [`Inbox::handle_incoming`] performs an unknown-sender DHT lookup; the
+/// observer lets the node count that lookup in its DHT metrics without
+/// coupling the network-free [`Inbox`] to [`MessengerState`].
+pub type ResolveObserver = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
 /// Pure crypto/store core for message composition and delivery: identity,
 /// contacts, and the inbox/outbox store, plus an optional DHT resolver for
 /// unknown-sender lookups.
@@ -111,6 +128,9 @@ pub struct Inbox {
     /// Optional DHT resolver for unknown-sender lookups (`None` in the
     /// network-free test seam).
     resolver: Option<Arc<DarkResolver>>,
+    /// Records inbound unknown-sender lookups in the node's DHT metrics
+    /// (`None` in the network-free test seam).
+    resolve_observer: Option<ResolveObserver>,
 }
 
 impl Inbox {
@@ -125,21 +145,25 @@ impl Inbox {
             contacts,
             messages,
             resolver: None,
+            resolve_observer: None,
         }
     }
 
-    /// Production constructor with the node's DHT resolver.
+    /// Production constructor with the node's DHT resolver and the observer
+    /// that records inbound sender lookups.
     pub fn with_resolver(
         identity: Option<Arc<IdentityStore>>,
         contacts: Arc<ContactStore>,
         messages: Arc<MessageStore>,
         resolver: Arc<DarkResolver>,
+        resolve_observer: Option<ResolveObserver>,
     ) -> Self {
         Self {
             identity: Mutex::new(identity),
             contacts,
             messages,
             resolver: Some(resolver),
+            resolve_observer,
         }
     }
 
@@ -256,9 +280,13 @@ impl Inbox {
                             "no DHT resolver available for unknown sender".to_string(),
                         )
                     })?;
-                let record = resolver
-                    .lookup_domain(&message.from_address)
-                    .map_err(MessengerError::Dark)?;
+                let lookup = resolver.lookup_domain(&message.from_address);
+                // The only DHT read on the receive path: report it so
+                // `messenger dht-metrics` reflects inbound lookups too.
+                if let Some(observer) = &self.resolve_observer {
+                    observer(&message.from_address, lookup.is_ok());
+                }
+                let record = lookup.map_err(MessengerError::Dark)?;
                 let pk = MlDsaPublicKey::from_bytes(&record.signing_public_key)
                     .map_err(|e| MessengerError::Crypto(format!("invalid record signing key: {e}")))?;
                 MessengerCrypto::verify(&pk, &message.signing_input(), &message.signature)?
@@ -322,7 +350,7 @@ pub struct MessengerState {
     /// The node's data directory (identity creation).
     data_dir: PathBuf,
     /// DHT/circuit counters.
-    dht_counters: Mutex<DhtCounters>,
+    dht_counters: Arc<Mutex<DhtCounters>>,
     /// Inbound messages dropped because the delivery queue was full.
     dropped_incoming: AtomicU64,
 }
@@ -339,14 +367,27 @@ impl MessengerState {
         let identity = IdentityStore::load(data_dir)?.map(Arc::new);
         let contacts = Arc::new(ContactStore::new(data_dir).await?);
         let messages = Arc::new(MessageStore::new(data_dir).await?);
-        let inbox = Inbox::with_resolver(identity, contacts, messages, Arc::clone(&resolver));
+        let dht_counters = Arc::new(Mutex::new(DhtCounters::default()));
+        // Inbound sender lookups are recorded through the same counters, so
+        // `messenger dht-metrics` covers both directions.
+        let counters = Arc::clone(&dht_counters);
+        let resolve_observer: Option<ResolveObserver> = Some(Arc::new(
+            move |domain: &str, found: bool| Self::record_resolve_in(&counters, domain, found),
+        ));
+        let inbox = Inbox::with_resolver(
+            identity,
+            contacts,
+            messages,
+            Arc::clone(&resolver),
+            resolve_observer,
+        );
 
         Ok(Self {
             inbox,
             p2p: p2p_handle,
             resolver,
             data_dir: data_dir.to_path_buf(),
-            dht_counters: Mutex::new(DhtCounters::default()),
+            dht_counters,
             dropped_incoming: AtomicU64::new(0),
         })
     }
@@ -396,14 +437,76 @@ impl MessengerState {
     /// cryptographically owned by that key, and the DHT record validator
     /// rejects different-key rebinding on every replica.
     ///
+    /// An expired local record is not a live registration: it is dropped and
+    /// the record is published again (see
+    /// [`DarkResolver::existing_registration`]).
+    ///
     /// Returns the dark address and whether it was already registered.
     pub async fn register_dark(&self) -> Result<(DarkAddress, bool)> {
         let identity = self.inbox.identity().ok_or(MessengerError::NoIdentity)?;
+        let domain = identity.dark_address().to_string();
+        let identity_key = identity.signing_keypair().public_key().to_vec();
 
+        // At most two attempts: the second follows dropping an expired local
+        // record, which is not a live registration.
+        for _attempt in 0..2 {
+            match self.publish_dark(identity.as_ref()).await {
+                Ok(dark) => {
+                    self.dht_counters
+                        .lock()
+                        .expect("dht counters poisoned")
+                        .domains_registered += 1;
+                    return Ok((dark, false));
+                }
+                Err(DarkResolverError::DomainExists) => {
+                    match self
+                        .resolver
+                        .existing_registration(&domain, &identity_key)
+                        .map_err(MessengerError::Dark)?
+                    {
+                        // Same identity: the domain is already registered;
+                        // derive the dark address exactly as
+                        // register_domain_with_keys did.
+                        ExistingRegistration::SameKey => {
+                            let name = domain.strip_suffix(".dark").unwrap_or(&domain);
+                            let dark = DarkResolver::generate_dark_address(&identity_key, Some(name))
+                                .map_err(MessengerError::Dark)?;
+                            return Ok((dark, true));
+                        }
+                        // Different identity: the record is cryptographically
+                        // owned by that key, and the DHT record validator
+                        // rejects a different-key put on every replica.
+                        ExistingRegistration::OtherKey => {
+                            return Err(MessengerError::DomainKeyMismatch { domain });
+                        }
+                        // Expired local record: drop it and publish again.
+                        ExistingRegistration::Expired => {
+                            self.resolver
+                                .cleanup_expired()
+                                .map_err(MessengerError::Dark)?;
+                        }
+                        // Raced with a cleanup: retry the publish.
+                        ExistingRegistration::Absent => {}
+                    }
+                }
+                Err(e) => return Err(MessengerError::Dark(e)),
+            }
+        }
+
+        // The expired entry survived `cleanup_expired` (a concurrent lookup
+        // repopulated it): report the expiry rather than claiming success.
+        Err(MessengerError::Dark(DarkResolverError::DomainExpired))
+    }
+
+    /// Publish the identity's `.dark` record (local cache + DHT, with the
+    /// remote read-back check).
+    async fn publish_dark(
+        &self,
+        identity: &IdentityStore,
+    ) -> std::result::Result<DarkAddress, DarkResolverError> {
         let addresses = self.listen_addresses().await;
         let local_peer_id = self.p2p.local_peer_id().await;
-
-        let dark = match self.resolver.register_domain_with_keys(
+        self.resolver.register_domain_with_keys(
             identity.signing_keypair(),
             identity.identity().kem_public_key.clone(),
             identity.dark_address(),
@@ -412,39 +515,7 @@ impl MessengerState {
             DARK_TTL_SECS,
             Self::network_peer_id(&local_peer_id),
             local_peer_id.to_bytes(),
-        ) {
-            Ok(dark) => dark,
-            Err(DarkResolverError::DomainExists) => {
-                // In-process re-registration: the local cache holds the
-                // domain. Compare the stored record's signing key with the
-                // identity's.
-                let stored = self
-                    .resolver
-                    .lookup_domain(identity.dark_address())
-                    .map_err(MessengerError::Dark)?;
-                let identity_key = identity.signing_keypair().public_key().to_vec();
-                if stored.signing_public_key != identity_key {
-                    return Err(MessengerError::DomainKeyMismatch {
-                        domain: identity.dark_address().to_string(),
-                    });
-                }
-                // Same identity: the domain is already registered; derive
-                // the dark address exactly as register_domain_with_keys did.
-                let name = identity
-                    .dark_address()
-                    .strip_suffix(".dark")
-                    .unwrap_or(identity.dark_address());
-                let dark = DarkResolver::generate_dark_address(&identity_key, Some(name))
-                    .map_err(MessengerError::Dark)?;
-                return Ok((dark, true));
-            }
-            Err(e) => return Err(MessengerError::Dark(e)),
-        };
-        self.dht_counters
-            .lock()
-            .expect("dht counters poisoned")
-            .domains_registered += 1;
-        Ok((dark, false))
+        )
     }
 
     /// Resolve a dark domain through the DHT, enforcing the record's
@@ -525,16 +596,34 @@ impl MessengerState {
     /// event is dropped with a `warn!` and counted by
     /// [`Self::record_dropped_incoming`], so a slow consumer can never stall
     /// the node's single P2P event loop.
+    ///
+    /// Up to [`INCOMING_CONCURRENCY`] messages are handled at once: each
+    /// unknown sender costs a DHT lookup, and handling those strictly in
+    /// order would let a burst of unknown senders delay legitimate traffic
+    /// behind them (until the queue filled and dropped it).
     pub fn spawn_incoming_worker(self: &Arc<Self>) -> tokio::sync::mpsc::Sender<(PeerId, Vec<u8>)> {
         let (tx, mut rx) =
             tokio::sync::mpsc::channel::<(PeerId, Vec<u8>)>(INCOMING_CHANNEL_CAPACITY);
+        let permits = Arc::new(tokio::sync::Semaphore::new(INCOMING_CONCURRENCY));
         let state = Arc::clone(self);
         tokio::spawn(async move {
             while let Some((peer_id, payload)) = rx.recv().await {
-                match state.handle_incoming(peer_id, &payload).await {
-                    Ok(id) => info!("Messenger: onion message {id} delivered from {peer_id}"),
-                    Err(e) => warn!("Messenger: failed to handle onion message from {peer_id}: {e}"),
-                }
+                // Acquire before spawning so at most INCOMING_CONCURRENCY
+                // handlers exist; the channel absorbs the backlog.
+                let permit = match Arc::clone(&permits).acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    match state.handle_incoming(peer_id, &payload).await {
+                        Ok(id) => info!("Messenger: onion message {id} delivered from {peer_id}"),
+                        Err(e) => {
+                            warn!("Messenger: failed to handle onion message from {peer_id}: {e}")
+                        }
+                    }
+                });
             }
         });
         tx
@@ -568,13 +657,17 @@ impl MessengerState {
         if ids.contains(&target_bytes) {
             return Ok(());
         }
+        // Advertised addresses come from a signature-verified DHT record, but
+        // they are still the peer's own (attacker-chosen) claim: filter out
+        // undialable entries, duplicates and overlong lists before dialing.
+        let addresses = sanitize_peer_addresses(addresses);
         if addresses.is_empty() {
             return Err(MessengerRpcError::P2P(format!(
-                "target peer {target} is not in the onion directory and no addresses are known"
+                "target peer {target} is not in the onion directory and no dialable addresses are known"
             )));
         }
 
-        for address in addresses {
+        for address in &addresses {
             let multiaddr = network_address_to_multiaddr(address);
             // Non-fatal: the directory poll below is the source of truth.
             let _ = self.p2p.add_address(*target, multiaddr.clone()).await;
@@ -602,7 +695,13 @@ impl MessengerState {
 
     /// Record a resolve outcome in the DHT counters.
     fn record_resolve(&self, domain: &str, found: bool) {
-        let mut counters = self.dht_counters.lock().expect("dht counters poisoned");
+        Self::record_resolve_in(&self.dht_counters, domain, found);
+    }
+
+    /// Record a resolve outcome into a shared counter set; also used by the
+    /// inbound resolve observer so `dht-metrics` covers both directions.
+    fn record_resolve_in(counters: &Mutex<DhtCounters>, domain: &str, found: bool) {
+        let mut counters = counters.lock().expect("dht counters poisoned");
         counters.last_resolve_domain = Some(domain.to_string());
         counters.last_resolve_found = Some(found);
     }
@@ -651,13 +750,85 @@ fn multiaddr_to_network_address(multiaddr: &Multiaddr) -> Option<NetworkAddress>
 }
 
 /// Parse a contact's stored multiaddr strings into network addresses;
+/// Upper bound on peer-advertised addresses kept per contact/record.
+///
+/// A record may advertise any number of addresses; only the first few are
+/// worth dialing.
+const MAX_PEER_ADDRESSES: usize = 8;
+
+/// Whether `ip` is loopback, private (RFC 1918 / ULA) or link-local.
+fn is_local_or_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            v6.is_loopback()
+                || (segments[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (segments[0] & 0xffc0) == 0xfe80 // fe80::/10 link local
+        }
+    }
+}
+
+/// Whether `address` is structurally dialable at all.
+fn is_dialable(address: &NetworkAddress) -> bool {
+    if address.port == 0 || address.ip.is_unspecified() || address.ip.is_multicast() {
+        return false;
+    }
+    match address.ip {
+        IpAddr::V4(v4) => !v4.is_broadcast(),
+        IpAddr::V6(_) => true,
+    }
+}
+
+/// Whether `QUDAG_STRICT_PEER_ADDRESSES` asks for hostile-network filtering.
+fn strict_peer_addresses() -> bool {
+    matches!(
+        std::env::var("QUDAG_STRICT_PEER_ADDRESSES").as_deref(),
+        Ok("1") | Ok("true")
+    )
+}
+
+/// Sanitize peer-advertised addresses before they are persisted or dialed.
+///
+/// The addresses come from a DHT record: signature-verified (the peer's own
+/// claim), but still attacker-chosen. Drop structurally unusable entries
+/// (port 0, unspecified, multicast, broadcast), de-duplicate, and cap the
+/// list so one record cannot fan a send out into many dials.
+///
+/// Loopback, private and link-local addresses are kept by default: single-host
+/// and LAN deployments advertise exactly those. Set
+/// `QUDAG_STRICT_PEER_ADDRESSES=1` on an untrusted network to drop them as
+/// well, so a contact cannot induce dials into the host's own loopback or
+/// private space.
+fn sanitize_peer_addresses(addresses: &[NetworkAddress]) -> Vec<NetworkAddress> {
+    sanitize_peer_addresses_with(addresses, strict_peer_addresses())
+}
+
+/// [`sanitize_peer_addresses`] with an explicit policy (testable).
+fn sanitize_peer_addresses_with(addresses: &[NetworkAddress], strict: bool) -> Vec<NetworkAddress> {
+    let mut out: Vec<NetworkAddress> = Vec::with_capacity(addresses.len().min(MAX_PEER_ADDRESSES));
+    for address in addresses {
+        if !is_dialable(address) || (strict && is_local_or_private(address.ip)) {
+            continue;
+        }
+        if out.contains(address) {
+            continue;
+        }
+        out.push(address.clone());
+        if out.len() == MAX_PEER_ADDRESSES {
+            break;
+        }
+    }
+    out
+}
 /// entries that do not parse to an IP + TCP port are skipped.
 fn contact_addresses_to_network(addresses: &[String]) -> Vec<NetworkAddress> {
-    addresses
+    let parsed: Vec<NetworkAddress> = addresses
         .iter()
         .filter_map(|s| s.parse::<Multiaddr>().ok())
         .filter_map(|ma| multiaddr_to_network_address(&ma))
-        .collect()
+        .collect();
+    sanitize_peer_addresses(&parsed)
 }
 
 /// Build a `/ip4|ip6/.../tcp/...` multiaddr from a [`NetworkAddress`].
@@ -829,8 +1000,8 @@ impl MessengerRpc for MessengerState {
         let record = self.resolve(address).await?;
         let peer_id = PeerId::from_bytes(&record.app_peer_id)
             .map_err(|e| MessengerRpcError::Other(format!("invalid record peer id: {e}")))?;
-        let addresses = record
-            .addresses
+        // Persist only sanitized addresses: they are re-dialed on every send.
+        let addresses = sanitize_peer_addresses(&record.addresses)
             .iter()
             .map(|a| network_address_to_multiaddr(a).to_string())
             .collect();
@@ -1037,5 +1208,52 @@ mod tests {
         let resolver = DarkResolver::with_dht(Arc::clone(&dht_dyn));
         let err = resolver.lookup_domain("tampered.dark").unwrap_err();
         assert!(matches!(err, DarkResolverError::InvalidSignature));
+    }
+
+    #[test]
+    fn sanitize_peer_addresses_drops_unusable_and_duplicates() {
+        use std::net::Ipv4Addr;
+
+        let addresses = vec![
+            NetworkAddress::from_ip_port(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080),
+            NetworkAddress::from_ip_port(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 0),
+            NetworkAddress::from_ip_port(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8080),
+            NetworkAddress::from_ip_port(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8080),
+            NetworkAddress::from_ip_port(IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8)), 9090),
+        ];
+        let kept = sanitize_peer_addresses_with(&addresses, false);
+        assert_eq!(kept.len(), 2, "unusable and duplicate entries dropped: {kept:?}");
+        assert_eq!(kept[0].port, 8080);
+        assert_eq!(kept[1].port, 9090);
+    }
+
+    #[test]
+    fn sanitize_peer_addresses_strict_drops_private_ranges() {
+        use std::net::Ipv4Addr;
+
+        let addresses = vec![
+            NetworkAddress::from_ip_port(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+            NetworkAddress::from_ip_port(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 16)), 8080),
+            NetworkAddress::from_ip_port(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 8080),
+        ];
+        // Default policy keeps loopback/private (single-host and LAN runs).
+        assert_eq!(sanitize_peer_addresses_with(&addresses, false).len(), 3);
+        // Strict policy drops them, keeping only the public address.
+        let strict = sanitize_peer_addresses_with(&addresses, true);
+        assert_eq!(strict.len(), 1);
+        assert_eq!(strict[0].ip.to_string(), "8.8.8.8");
+    }
+
+    #[test]
+    fn sanitize_peer_addresses_caps_the_list() {
+        use std::net::Ipv4Addr;
+
+        let addresses: Vec<NetworkAddress> = (1u8..=20)
+            .map(|i| NetworkAddress::from_ip_port(IpAddr::V4(Ipv4Addr::new(8, 8, 8, i)), 8080))
+            .collect();
+        assert_eq!(
+            sanitize_peer_addresses_with(&addresses, false).len(),
+            MAX_PEER_ADDRESSES
+        );
     }
 }
