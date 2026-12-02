@@ -1,0 +1,42 @@
+[package]
+name = "qudag-messenger"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+include = ["/src/**", "/Cargo.toml", "/README.md"]
+description = "QuDAG messenger core: quantum-resistant identity, envelope crypto, and JSON message/contacts stores"
+documentation = "https://docs.rs/qudag-messenger"
+readme = "README.md"
+keywords = ["messaging", "post-quantum", "e2e-encryption", "dark-address"]
+categories = ["cryptography", "network-programming"]
+
+[dependencies]
+# QuDAG
+qudag-crypto = { version = "0.6.0", path = "../crypto" }
+
+# Serialization
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+
+# Crypto
+chacha20poly1305 = "0.10"
+rand.workspace = true
+blake3.workspace = true
+
+# Identity
+libp2p = "0.57"
+
+# Async / utils
+tokio.workspace = true
+uuid.workspace = true
+async-trait.workspace = true
+
+# Errors
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3.0"

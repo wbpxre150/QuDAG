@@ -3,6 +3,7 @@ members = [
     "qudag",
     "core/crypto",
     "core/dag",
+    "core/messenger",
     "core/network",
     "core/protocol",
     "core/vault",
