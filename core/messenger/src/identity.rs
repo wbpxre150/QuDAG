@@ -99,6 +99,21 @@ impl IdentityStore {
         Self::from_identity(identity, path)
     }
 
+    /// Load the persisted identity without creating one.
+    ///
+    /// Returns `Ok(None)` when no identity file exists yet; the identity is
+    /// created on first `messenger identity --name <n>`, not at node start.
+    pub fn load(data_dir: &Path) -> Result<Option<Self>> {
+        let path = data_dir.join(MESSENGER_DIR).join(IDENTITY_FILE);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(MessengerError::Io(e)),
+        };
+        let identity = serde_json::from_slice::<NodeIdentity>(&bytes)?;
+        Ok(Some(Self::from_identity(identity, path)?))
+    }
+
     /// Parse a persisted identity and enforce the dark-address match.
     fn parse_identity(bytes: &[u8], path: &Path, expected_address: &str) -> Result<NodeIdentity> {
         let identity = serde_json::from_slice::<NodeIdentity>(bytes)?;

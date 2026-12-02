@@ -16,6 +16,7 @@ categories = ["cryptography", "network-programming"]
 [dependencies]
 # QuDAG
 qudag-crypto = { version = "0.6.0", path = "../crypto" }
+qudag-network = { version = "0.6.0", path = "../network" }
 
 # Serialization
 serde.workspace = true

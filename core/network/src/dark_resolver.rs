@@ -486,7 +486,11 @@ impl DarkResolver {
             && !name.ends_with('-')
     }
 
-    /// Register a new .dark domain with quantum-resistant signatures
+    /// Register a new .dark domain with quantum-resistant signatures.
+    ///
+    /// Mints a fresh ML-DSA + ML-KEM keypair per call and delegates to
+    /// [`Self::register_domain_with_keys`]; only the public keys are
+    /// published in the record.
     #[allow(clippy::too_many_arguments)]
     pub fn register_domain<R: CryptoRng + RngCore>(
         &self,
@@ -505,18 +509,61 @@ impl DarkResolver {
         let (kem_public, _kem_secret) =
             MlKem768::keygen().map_err(|e| DarkResolverError::CryptoError(e.to_string()))?;
 
-        // Generate dark address from signing public key
-        let dark_address = Self::generate_dark_address(signing_keypair.public_key(), custom_name)?;
+        // Derive the domain from the custom name (or the key-derived address)
+        let domain = match custom_name {
+            Some(name) => {
+                if !Self::is_valid_custom_name(name) {
+                    return Err(DarkResolverError::InvalidDomain);
+                }
+                format!("{}.dark", name)
+            }
+            None => Self::generate_dark_address(signing_keypair.public_key(), None)?.domain,
+        };
 
-        // Validate domain doesn't exist
-        if !Self::is_valid_dark_domain(&dark_address.domain) {
+        self.register_domain_with_keys(
+            &signing_keypair,
+            kem_public.as_bytes().to_vec(),
+            &domain,
+            addresses,
+            alias,
+            ttl,
+            owner_id,
+            libp2p_peer_id,
+        )
+    }
+
+    /// Register a new .dark domain using caller-provided keys.
+    ///
+    /// Identity-bound registration: the record carries the caller's
+    /// persistent ML-DSA signing keypair and ML-KEM public key instead of
+    /// freshly minted (and discarded) ones, so the published record is a
+    /// proof of possession of the node's long-lived identity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_domain_with_keys(
+        &self,
+        signing_keypair: &MlDsaKeyPair,
+        kem_public: Vec<u8>,
+        domain: &str,
+        addresses: Vec<NetworkAddress>,
+        alias: Option<String>,
+        ttl: u32,
+        owner_id: PeerId,
+        libp2p_peer_id: Vec<u8>,
+    ) -> Result<DarkAddress, DarkResolverError> {
+        // Validate domain name
+        if !Self::is_valid_dark_domain(domain) {
             return Err(DarkResolverError::InvalidDomain);
         }
 
+        // Generate dark address from signing public key (key-derived
+        // address bound to the caller-supplied domain)
+        let name = domain.strip_suffix(".dark").unwrap_or(domain);
+        let dark_address = Self::generate_dark_address(signing_keypair.public_key(), Some(name))?;
+
         // Create domain record
         let record = DarkDomainRecord::new(
-            &signing_keypair,
-            kem_public.as_bytes().to_vec(),
+            signing_keypair,
+            kem_public,
             addresses,
             alias,
             ttl,
@@ -562,7 +609,7 @@ impl DarkResolver {
             let index_record = PeerIdIndexRecord::new(
                 owner_id,
                 dark_address.domain.clone(),
-                &signing_keypair,
+                signing_keypair,
             )?;
             let index_key = Self::peer_id_to_dht_key(&owner_id);
             let mut index_value = vec![PEER_ID_INDEX_RECORD_PREFIX];

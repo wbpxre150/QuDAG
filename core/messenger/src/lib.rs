@@ -20,15 +20,18 @@ pub mod contacts;
 pub mod crypto;
 pub mod identity;
 pub mod message;
+pub mod state;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use qudag_network::dark_resolver::DarkResolverError;
 use thiserror::Error;
 
 pub use contacts::{Contact, ContactStore};
 pub use crypto::{EncryptedEnvelope, MessengerCrypto};
 pub use identity::{IdentityStore, NodeIdentity, MESSENGER_DIR};
 pub use message::{Message, MessageStore};
+pub use state::{DarkStatus, MessengerState, ResolvedRecord};
 
 /// Errors that can occur in the messenger.
 #[derive(Debug, Error)]
@@ -64,6 +67,14 @@ pub enum MessengerError {
     /// A contact with the given dark address already exists.
     #[error("contact already exists: {0}")]
     ContactExists(String),
+
+    /// No messenger identity exists yet (create one with a name first).
+    #[error("no messenger identity: create one with `qudag messenger identity --name <name>`")]
+    NoIdentity,
+
+    /// Dark domain resolver failure (registration, lookup, revocation).
+    #[error("dark domain error: {0}")]
+    Dark(DarkResolverError),
 }
 
 /// Convenience result type for messenger operations.
