@@ -2401,6 +2401,21 @@ advertise_host: node_config.advertise_host,
     // to a worker task so the P2P event loop is never blocked per payload.
     let messenger_incoming = messenger.spawn_incoming_worker();
 
+    // Start the JSON-RPC server exposing the messenger service. A bind
+    // failure (e.g. the RPC port is already taken) fails node startup
+    // instead of leaving a ready-looking node without messenger RPC.
+    let (mut rpc_server, mut rpc_command_rx) = RpcServer::new_tcp(node_config.rpc_port);
+    rpc_server.set_messenger_handle(messenger.clone() as Arc<dyn MessengerRpc>);
+    if let Err(e) = rpc_server.start().await {
+        return Err(format!(
+            "Failed to start RPC server on port {}: {}",
+            node_config.rpc_port, e
+        )
+        .into());
+    }
+    info!("RPC server listening on 127.0.0.1:{}", node_config.rpc_port);
+    println!("  RPC Port: {} (messenger service)", node_config.rpc_port);
+
     println!("✓ QuDAG node started successfully");
     println!("  P2P networking: Active");
     println!("  DAG consensus: Active");
@@ -2431,16 +2446,6 @@ advertise_host: node_config.advertise_host,
             }
         }
     });
-
-    // Start the JSON-RPC server exposing the messenger service
-    let (mut rpc_server, mut rpc_command_rx) = RpcServer::new_tcp(node_config.rpc_port);
-    rpc_server.set_messenger_handle(messenger.clone() as Arc<dyn MessengerRpc>);
-    if let Err(e) = rpc_server.start().await {
-        warn!("Failed to start RPC server on port {}: {}", node_config.rpc_port, e);
-    } else {
-        info!("RPC server listening on 127.0.0.1:{}", node_config.rpc_port);
-        println!("  RPC Port: {} (messenger service)", node_config.rpc_port);
-    }
 
     // Drain RPC command responses (stop/status) so callers do not hang
     let rpc_shutdown_signal = Arc::clone(&shutdown_signal);

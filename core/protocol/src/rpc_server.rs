@@ -182,6 +182,8 @@ pub struct RpcServer {
     auth_token: Option<String>,
     rate_limiter: Arc<Mutex<RateLimiter>>,
     auth_keys: Arc<RwLock<HashMap<String, MlDsaPublicKey>>>,
+    /// Local address the TCP listener bound to (set by `start`; None for Unix)
+    bound_addr: Option<std::net::SocketAddr>,
     #[allow(dead_code)]
     start_time: SystemTime,
 }
@@ -453,6 +455,7 @@ impl RpcServer {
             auth_token: std::env::var("RPC_AUTH_TOKEN").ok(),
             rate_limiter: Arc::new(Mutex::new(RateLimiter::new(60))), // 60 requests per minute
             auth_keys: Arc::new(RwLock::new(HashMap::new())),
+            bound_addr: None,
             start_time: SystemTime::now(),
         };
 
@@ -479,6 +482,7 @@ impl RpcServer {
             auth_token: std::env::var("RPC_AUTH_TOKEN").ok(),
             rate_limiter: Arc::new(Mutex::new(RateLimiter::new(60))),
             auth_keys: Arc::new(RwLock::new(HashMap::new())),
+            bound_addr: None,
             start_time: SystemTime::now(),
         };
 
@@ -506,10 +510,16 @@ impl RpcServer {
             auth_token: Some(auth_token),
             rate_limiter: Arc::new(Mutex::new(RateLimiter::new(60))),
             auth_keys: Arc::new(RwLock::new(HashMap::new())),
+            bound_addr: None,
             start_time: SystemTime::now(),
         };
 
         (server, command_rx)
+    }
+
+    /// Local address the TCP listener is bound to, if started with TCP transport.
+    pub fn bound_addr(&self) -> Option<std::net::SocketAddr> {
+        self.bound_addr
     }
 
     /// Set the node handle for real operations
@@ -540,6 +550,12 @@ impl RpcServer {
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
         self.shutdown_tx = Some(shutdown_tx);
 
+        // Report the listener bind result before returning so bind failures
+        // (e.g. address in use) propagate to the caller instead of leaving a
+        // ready-looking server that never bound.
+        let (bind_tx, bind_rx) =
+            tokio::sync::oneshot::channel::<Result<Option<std::net::SocketAddr>, ProtocolError>>();
+
         let command_tx = self.command_tx.clone();
         let network_manager = Arc::clone(&self.network_manager);
         // let node = self.node.clone();
@@ -557,14 +573,20 @@ impl RpcServer {
                         Ok(l) => l,
                         Err(e) => {
                             error!("Failed to bind TCP listener: {}", e);
+                            let _ = bind_tx.send(Err(ProtocolError::NetworkError(format!(
+                                "failed to bind TCP listener on {}: {}",
+                                addr, e
+                            ))));
                             return;
                         }
                     };
 
-                    info!(
-                        "RPC server listening on TCP: {}",
-                        listener.local_addr().unwrap()
-                    );
+                    let local_addr = listener.local_addr().ok();
+                    let _ = bind_tx.send(Ok(local_addr));
+
+                    if let Some(local_addr) = local_addr {
+                        info!("RPC server listening on TCP: {}", local_addr);
+                    }
 
                     loop {
                         tokio::select! {
@@ -615,6 +637,10 @@ impl RpcServer {
                         "Unix socket RPC transport ({}) is not supported on this platform",
                         path
                     );
+                    let _ = bind_tx.send(Err(ProtocolError::Internal(format!(
+                        "Unix socket RPC transport ({}) is not supported on this platform",
+                        path
+                    ))));
                 }
                 #[cfg(unix)]
                 RpcTransport::Unix(path) => {
@@ -625,9 +651,15 @@ impl RpcServer {
                         Ok(l) => l,
                         Err(e) => {
                             error!("Failed to bind Unix listener: {}", e);
+                            let _ = bind_tx.send(Err(ProtocolError::NetworkError(format!(
+                                "failed to bind Unix listener on {}: {}",
+                                path, e
+                            ))));
                             return;
                         }
                     };
+
+                    let _ = bind_tx.send(Ok(None));
 
                     info!("RPC server listening on Unix socket: {}", path);
 
@@ -666,7 +698,16 @@ impl RpcServer {
             }
         });
 
-        Ok(())
+        match bind_rx.await {
+            Ok(Ok(addr)) => {
+                self.bound_addr = addr;
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(ProtocolError::Internal(
+                "RPC listener task dropped before reporting bind result".into(),
+            )),
+        }
     }
 
     /// Stop RPC server
@@ -1472,6 +1513,25 @@ mod tests {
             RpcTransport::Tcp(addr) => assert!(addr.contains(":0")),
             _ => panic!("Expected TCP transport"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_tcp_double_bind_fails() {
+        let (mut server, _rx) = RpcServer::new_tcp(0); // Port 0 for automatic assignment
+        server.start().await.unwrap();
+        let port = server
+            .bound_addr()
+            .expect("bound address reported after start")
+            .port();
+
+        let (mut server2, _rx2) = RpcServer::new_tcp(port);
+        let err = server2
+            .start()
+            .await
+            .expect_err("second bind on the same port must fail");
+        assert!(err.to_string().contains("127.0.0.1"));
+
+        let _ = server.stop().await;
     }
 
     #[tokio::test]
