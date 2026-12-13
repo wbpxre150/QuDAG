@@ -48,12 +48,15 @@ async fn request_frame_is_be_length_prefixed_with_uuid_id_and_null_params() {
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let (header, body) = read_one_frame(&mut stream).await;
+        // The client checks the echoed id (P2-10): parse the request id
+        // out of the body BEFORE handing it to the capture channel.
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
         capture_tx.send((header, body)).unwrap();
 
-        // Reply with a canned success so the client call completes. The
-        // client does not check the echoed id (CLI house precedent).
+        // Reply with a canned success so the client call completes —
+        // echoing the request's id, as the real node does.
         let reply = serde_json::json!({
-            "id": "00000000-0000-4000-8000-000000000000",
+            "id": request["id"],
             "result": {"ok": true},
             "error": null,
         });
@@ -116,9 +119,11 @@ async fn app_error_envelope_maps_to_app_variant() {
 
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let (_header, _body) = read_one_frame(&mut stream).await;
+        let (_header, body) = read_one_frame(&mut stream).await;
+        // The client checks the echoed id (P2-10): echo the request's id.
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let reply = serde_json::json!({
-            "id": "00000000-0000-4000-8000-000000000000",
+            "id": request["id"],
             "result": null,
             "error": {"code": -32000, "message": "no messenger identity: create one first"},
         });
@@ -148,9 +153,11 @@ async fn normal_roundtrip_returns_result_value() {
 
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let (_header, _body) = read_one_frame(&mut stream).await;
+        let (_header, body) = read_one_frame(&mut stream).await;
+        // The client checks the echoed id (P2-10): echo the request's id.
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let reply = serde_json::json!({
-            "id": "00000000-0000-4000-8000-000000000000",
+            "id": request["id"],
             "result": {"connected_peers": 2, "identity": null},
             "error": null,
         });
@@ -163,4 +170,33 @@ async fn normal_roundtrip_returns_result_value() {
     assert!(result["identity"].is_null());
 
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn response_id_mismatch_is_closed_without_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (_header, _body) = read_one_frame(&mut stream).await;
+        // A stale id: the frame is not an answer to THIS request
+        // (P2-10), however well-formed it is. The all-zero UUID can
+        // never collide with the client's fresh v4 id.
+        let reply = serde_json::json!({
+            "id": "00000000-0000-4000-8000-000000000000",
+            "result": {"ok": true},
+            "error": null,
+        });
+        write_frame(&mut stream, reply.to_string().as_bytes()).await;
+    });
+
+    let client = RpcClient::new("127.0.0.1", port);
+    let err = client
+        .call_no_args("messenger_status")
+        .await
+        .unwrap_err();
+    assert_eq!(err, RpcError::ClosedWithoutResponse);
+
+    server.abort();
 }

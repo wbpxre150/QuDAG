@@ -1,6 +1,9 @@
 //! `qudag-tui` entry point: a crossterm raw-mode terminal with an event
 //! loop that feeds every key event to [`qudag_tui::app::update`] plus a
-//! 2 s tokio interval tick.
+//! 2 s tokio interval tick. Keys arrive through ONE long-lived reader
+//! task (P2-2), so no consumed key is ever dropped, and one frame is
+//! drawn BEFORE the cold-start refresh (P2-1) so a blackholed port
+//! never shows a blank alternate screen.
 //!
 //! The loop stays thin on purpose: state transitions live in
 //! [`qudag_tui::app::update`]. The extra wiring is the contacts-tab list
@@ -126,9 +129,12 @@ fn restore_terminal() {
     let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
 }
 
-/// The event loop: draw, then handle one crossterm event (if any) and the
+/// The event loop: draw, then handle one key event (if any) and the
 /// 2 s tick (if due). [`app::update`] owns every state transition; the
-/// tick issues zero RPCs unless the inbox tab is focused (enforced there).
+/// tick issues zero RPCs unless the inbox tab is focused (enforced
+/// there). Keys arrive through ONE long-lived reader task (P2-2), so a
+/// key already consumed by `event::poll` waits in a channel instead of
+/// being dropped when the tick branch wins `select!`.
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     args: &Args,
@@ -139,6 +145,47 @@ async fn event_loop(
     // Rate-limit discipline: after a slow RPC a burst of missed ticks
     // must not fire — skip them instead.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // P2-2: ONE long-lived reader task replaces the per-iteration
+    // `wait_for_key`. It loops `event::poll(100 ms)` / `event::read()`
+    // (synchronous syscalls, off the worker thread) and sends every
+    // Press `KeyEvent` into an mpsc channel; the select loop reads the
+    // receiver, so a key consumed while the tick branch runs is never
+    // lost. The reader exits when the channel closes (quit) or stdin
+    // fails — no key is ever consumed-then-dropped.
+    let (key_tx, mut key_rx) = tokio::sync::mpsc::unbounded_channel::<KeyEvent>();
+    let key_reader = tokio::task::spawn_blocking(move || {
+        let tx = key_tx;
+        loop {
+            // The channel closes when the loop drops the receiver
+            // (quit): exit within one poll cycle.
+            if tx.is_closed() {
+                break;
+            }
+            match event::poll(Duration::from_millis(100)) {
+                Ok(true) => match event::read() {
+                    // Windows reports Release events too — only Press
+                    // counts. Non-key events (resize, focus, mouse)
+                    // carry no meaning for this UI: skip them.
+                    Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                        if tx.send(key).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                },
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    // P2-1: draw ONE frame BEFORE the cold-start refresh — against a
+    // blackholed (non-refusing) port the refresh can take the full 30 s
+    // deadline, and the user must see the UI with its status line
+    // immediately instead of a blank alternate screen.
+    terminal.draw(|frame| ui::draw(&state, frame))?;
 
     // Cold start: exactly one fetch so the identity pane opens with the
     // real identity — or the create prompt / "node not listening" status.
@@ -160,41 +207,27 @@ async fn event_loop(
             _ = tick.tick() => {
                 app::update(Msg::Tick, &mut state, &rpc).await;
             }
-            // Keyboard: crossterm's event API is synchronous, so the
-            // short-timeout poll runs off the worker thread; `None`
-            // means no key arrived and the loop simply redraws.
-            key = wait_for_key() => {
-                if let Some(key) = key {
-                    let tab_before = state.tab;
-                    handle_key(key, &mut state, &mut secondary_field, &rpc).await;
-                    if state.tab != tab_before {
-                        // Field focus belongs to the previous pane only.
-                        secondary_field = false;
-                    }
+            // Keyboard (P2-2): the reader task feeds the channel, so
+            // keys consumed while the tick branch runs are never lost.
+            key = key_rx.recv() => {
+                // `None` means the reader exited (stdin failed): the
+                // loop can no longer receive keys — stop.
+                let Some(key) = key else { break };
+                let tab_before = state.tab;
+                handle_key(key, &mut state, &mut secondary_field, &rpc).await;
+                if state.tab != tab_before {
+                    // Field focus belongs to the previous pane only.
+                    secondary_field = false;
                 }
             }
         }
     }
-    Ok(())
-}
 
-/// Wait up to 100 ms for a key press. crossterm's `event::poll`/`read`
-/// are synchronous syscalls, so they run in a blocking task; Windows
-/// reports Release events too — only Press counts.
-async fn wait_for_key() -> Option<KeyEvent> {
-    let pressed = tokio::task::spawn_blocking(|| {
-        if event::poll(Duration::from_millis(100)).unwrap_or(false) {
-            event::read().ok()
-        } else {
-            None
-        }
-    })
-    .await
-    .ok();
-    match pressed {
-        Some(Some(Event::Key(key))) if key.kind == KeyEventKind::Press => Some(key),
-        _ => None,
-    }
+    // P2-2: close the channel and reap the reader — it notices the
+    // closed channel within one 100 ms poll cycle and exits.
+    drop(key_rx);
+    let _ = key_reader.await;
+    Ok(())
 }
 
 /// Map one key press to [`app::update`], plus the contacts-tab list

@@ -12,6 +12,9 @@
 //! - a 2 s [`Msg::Tick`] issues ONE `messenger_inbox` call only while the
 //!   inbox tab is focused, zero otherwise;
 //! - `r` ([`Msg::Refresh`]) issues exactly one RPC for the focused pane;
+//! - every outbound request (tick, manual refresh, action) counts against
+//!   a rolling 60 s / 50-request budget (P2-3); once the window is full
+//!   the request is refused with a "rate-limit budget reached" note;
 //! - `messenger_send` and `messenger_dark_register` are never retried —
 //!   the register flow re-reads `messenger_dark_status` once afterwards and
 //!   reports THAT (a single-node testnet returns QuorumFailed while the
@@ -19,6 +22,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 
@@ -288,6 +293,31 @@ pub struct TabInputs {
     pub dark_domain: String,
 }
 
+/// P2-3 client-side rate-limit budget. The server silently drops the
+/// socket past 60 requests/min/IP (`core/protocol/src/rpc_server.rs`),
+/// so the app keeps a rolling 60 s window of outbound request timestamps
+/// and refuses further requests once the window holds 50 — comfortably
+/// under the server limit while allowing the 30/min inbox tick plus
+/// manual refreshes and actions.
+pub const BUDGET_WINDOW: Duration = Duration::from_secs(60);
+/// Max outbound requests inside [`BUDGET_WINDOW`].
+pub const BUDGET_MAX_REQUESTS: usize = 50;
+
+const BUDGET_WINDOW_MS: u64 = BUDGET_WINDOW.as_millis() as u64;
+
+/// The clock behind the budget window: milliseconds since an arbitrary
+/// monotonic epoch. Production reads the system clock; tests inject a
+/// fake so the rolling window is deterministic without sleeping.
+pub type BudgetClock = Rc<dyn Fn() -> u64>;
+
+/// Production [`BudgetClock`]: ms since the Unix epoch.
+fn system_clock_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Full application state.
 pub struct AppState {
     /// Focused tab.
@@ -333,6 +363,12 @@ pub struct AppState {
     pub rpc_host: String,
     /// RPC target port (used in error text).
     pub rpc_port: u16,
+    /// P2-3: rolling 60 s window of outbound request timestamps (ms on
+    /// [`BudgetClock`]), oldest first; pruned on every budget check.
+    budget_window: Vec<u64>,
+    /// P2-3: the clock behind [`budget_window`](Self::budget_window);
+    /// production reads the system clock, tests inject a fake.
+    budget_clock: BudgetClock,
 }
 
 impl AppState {
@@ -358,7 +394,24 @@ impl AppState {
             dark_check: None,
             rpc_host: rpc_host.into(),
             rpc_port,
+            budget_window: Vec::new(),
+            budget_clock: Rc::new(system_clock_ms),
         }
+    }
+
+    /// P2-3: may ONE more outbound request go out? Prunes the rolling
+    /// window to [`BUDGET_WINDOW`] and records the current clock time
+    /// when it returns `true`; returns `false` once the window already
+    /// holds [`BUDGET_MAX_REQUESTS`] timestamps.
+    fn budget_allow(&mut self) -> bool {
+        let now = (self.budget_clock)();
+        self.budget_window
+            .retain(|&t| now.saturating_sub(t) < BUDGET_WINDOW_MS);
+        if self.budget_window.len() >= BUDGET_MAX_REQUESTS {
+            return false;
+        }
+        self.budget_window.push(now);
+        true
     }
 }
 
@@ -424,6 +477,19 @@ fn fail(state: &mut AppState, err: &RpcError) {
     state.status_line = map_error(err, &state.rpc_host, state.rpc_port);
 }
 
+/// P2-3 gate: record ONE outbound request in the rolling budget window.
+/// Returns `false` — having written the refusal note — once the window
+/// already holds [`BUDGET_MAX_REQUESTS`] requests; the caller must then
+/// skip the request entirely (the client can never trip the server's
+/// silent drop at 60/min/IP).
+fn budget_gate(state: &mut AppState) -> bool {
+    if state.budget_allow() {
+        return true;
+    }
+    state.status_line = "rate-limit budget reached".to_string();
+    false
+}
+
 /// The focused tab's primary input line, if it has one.
 fn active_input_mut(state: &mut AppState) -> Option<&mut String> {
     match state.tab {
@@ -450,9 +516,14 @@ pub fn pane_has_input(tab: Tab) -> bool {
 /// One `messenger_inbox` call — the only RPC the 2 s tick is allowed to
 /// issue, and only while the inbox tab is focused.
 async fn poll_inbox(state: &mut AppState, rpc: &dyn MessengerRpc) {
+    if !budget_gate(state) {
+        return;
+    }
     match rpc.inbox().await {
         Ok(entries) => {
-            state.status_line = format!("inbox: {} message(s)", entries.len());
+            // P2-9: a successful poll no longer rewrites the status
+            // line, so action messages survive while the inbox tab is
+            // focused; errors still land there via `fail`.
             state.inbox = entries;
         }
         Err(e) => fail(state, &e),
@@ -460,6 +531,9 @@ async fn poll_inbox(state: &mut AppState, rpc: &dyn MessengerRpc) {
 }
 
 async fn refresh_identity(state: &mut AppState, rpc: &dyn MessengerRpc) {
+    if !budget_gate(state) {
+        return;
+    }
     match rpc.identity(None).await {
         Ok(info) => {
             state.needs_identity = false;
@@ -476,6 +550,9 @@ async fn create_identity(state: &mut AppState, rpc: &dyn MessengerRpc) {
         state.status_line = "type an identity name, then press Enter".to_string();
         return;
     }
+    if !budget_gate(state) {
+        return;
+    }
     match rpc.identity(Some(name)).await {
         Ok(info) => {
             state.needs_identity = false;
@@ -488,6 +565,9 @@ async fn create_identity(state: &mut AppState, rpc: &dyn MessengerRpc) {
 }
 
 async fn refresh_status(state: &mut AppState, rpc: &dyn MessengerRpc) {
+    if !budget_gate(state) {
+        return;
+    }
     match rpc.status().await {
         Ok(status) => {
             state.status_line = format!(
@@ -502,6 +582,9 @@ async fn refresh_status(state: &mut AppState, rpc: &dyn MessengerRpc) {
 }
 
 async fn refresh_contacts(state: &mut AppState, rpc: &dyn MessengerRpc) {
+    if !budget_gate(state) {
+        return;
+    }
     match rpc.contacts_list().await {
         Ok(contacts) => {
             state.status_line = format!("contacts: {}", contacts.len());
@@ -521,6 +604,9 @@ async fn do_contacts_add(state: &mut AppState, rpc: &dyn MessengerRpc) {
         let name = state.inputs.contact_name.trim();
         (!name.is_empty()).then(|| name.to_string())
     };
+    if !budget_gate(state) {
+        return;
+    }
     match rpc.contacts_add(address, display_name).await {
         Ok(contact) => {
             state
@@ -546,6 +632,9 @@ async fn do_contacts_remove(state: &mut AppState, rpc: &dyn MessengerRpc) {
         return;
     };
     let address = contact.dark_address.clone();
+    if !budget_gate(state) {
+        return;
+    }
     match rpc.contacts_remove(address.clone()).await {
         Ok(()) => {
             state.contacts.retain(|c| c.dark_address != address);
@@ -568,6 +657,9 @@ async fn do_send(state: &mut AppState, rpc: &dyn MessengerRpc) {
         state.status_line = "send needs both an address and a text".to_string();
         return;
     }
+    if !budget_gate(state) {
+        return;
+    }
     match rpc.send(address, text).await {
         Ok(result) => {
             state.status_line = format!("sent: {} ({} hop(s))", result.message_id, result.circuit_hops.len());
@@ -585,18 +677,26 @@ async fn do_read(state: &mut AppState, rpc: &dyn MessengerRpc) {
     }
     match raw.parse::<u64>() {
         Err(_) => state.status_line = "index must be a positive integer (1-based)".to_string(),
-        Ok(index) => match rpc.read(index).await {
-            Ok(result) => {
-                state.status_line =
-                    format!("read: {} from {}", result.id, result.from_address);
-                state.read_result = Some(result);
+        Ok(index) => {
+            if !budget_gate(state) {
+                return;
             }
-            Err(e) => fail(state, &e),
-        },
+            match rpc.read(index).await {
+                Ok(result) => {
+                    state.status_line =
+                        format!("read: {} from {}", result.id, result.from_address);
+                    state.read_result = Some(result);
+                }
+                Err(e) => fail(state, &e),
+            }
+        }
     }
 }
 
 async fn refresh_dht(state: &mut AppState, rpc: &dyn MessengerRpc) {
+    if !budget_gate(state) {
+        return;
+    }
     match rpc.dht_metrics().await {
         Ok(metrics) => {
             state.status_line = format!("dht: {} domain(s) registered", metrics.domains_registered);
@@ -607,6 +707,9 @@ async fn refresh_dht(state: &mut AppState, rpc: &dyn MessengerRpc) {
 }
 
 async fn refresh_dark(state: &mut AppState, rpc: &dyn MessengerRpc) {
+    if !budget_gate(state) {
+        return;
+    }
     match rpc.dark_status().await {
         Ok(status) => {
             state.status_line = if status.registered {
@@ -625,7 +728,14 @@ async fn refresh_dark(state: &mut AppState, rpc: &dyn MessengerRpc) {
 /// testnet the register call returns QuorumFailed while the registration
 /// actually persisted, so the re-read is the source of truth.
 async fn register_dark(state: &mut AppState, rpc: &dyn MessengerRpc) {
+    if !budget_gate(state) {
+        return;
+    }
     let register_err = rpc.dark_register().await.err();
+    // The status re-read is an outbound request too: gate it separately.
+    if !budget_gate(state) {
+        return;
+    }
     match rpc.dark_status().await {
         Ok(status) => {
             let registered = status.registered;
@@ -655,6 +765,9 @@ async fn register_dark(state: &mut AppState, rpc: &dyn MessengerRpc) {
 
 async fn do_dark_check(state: &mut AppState, rpc: &dyn MessengerRpc) {
     let domain = state.inputs.dark_domain.trim().to_string();
+    if !budget_gate(state) {
+        return;
+    }
     match rpc.dark_check(domain).await {
         Ok(result) => {
             state.status_line = if result.found {
@@ -1272,5 +1385,56 @@ mod tests {
 
         update(Msg::Char('q'), &mut state, &rpc).await;
         assert!(state.quit, "'q' quits in view mode");
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_respects_budget() {
+        use std::cell::Cell;
+
+        // P2-3: a deterministic clock — the test advances it explicitly,
+        // no sleeping. The budget window reads [`BudgetClock`] in ms.
+        let now = Rc::new(Cell::new(0u64));
+        let clock: BudgetClock = {
+            let now = Rc::clone(&now);
+            Rc::new(move || now.get())
+        };
+
+        let rpc = FakeRpc::new();
+        let mut state = AppState::new("127.0.0.1", 19090);
+        state.budget_clock = clock;
+        state.tab = Tab::Identity;
+
+        // The first 50 manual refreshes each issue exactly one RPC.
+        for expected in 1..=BUDGET_MAX_REQUESTS {
+            update(Msg::Refresh, &mut state, &rpc).await;
+            assert_eq!(
+                rpc.count("messenger_identity"),
+                expected,
+                "refresh {expected} must reach the node"
+            );
+        }
+
+        // The 51st is refused with the budget note — zero new RPCs.
+        update(Msg::Refresh, &mut state, &rpc).await;
+        assert_eq!(
+            rpc.count("messenger_identity"),
+            BUDGET_MAX_REQUESTS,
+            "the budget must refuse the 51st request"
+        );
+        assert!(state.status_line.contains("rate-limit budget reached"));
+
+        // Advance the fake clock past the 60 s window: the timestamps
+        // fall out of the rolling window and requests flow again.
+        now.set(BUDGET_WINDOW_MS + 1);
+        update(Msg::Refresh, &mut state, &rpc).await;
+        assert_eq!(
+            rpc.count("messenger_identity"),
+            BUDGET_MAX_REQUESTS + 1,
+            "a cleared window must let requests through again"
+        );
+        assert!(
+            !state.status_line.contains("rate-limit budget reached"),
+            "the refusal note must be replaced once the window clears"
+        );
     }
 }
