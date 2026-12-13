@@ -7,5 +7,5 @@
 //! loopback JSON-RPC socket directly (raw TCP with a u32 big-endian length
 //! prefix and JSON bodies), exposing identity, contacts, send, inbox, and
 //! read panes plus read-only messenger status views.
-//!
-//! Scaffold stage: the crate has no modules yet.
+
+pub mod rpc;
