@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 //! `qudag-tui` entry point: a crossterm raw-mode terminal with an event
 //! loop that feeds every key event to [`qudag_tui::app::update`] plus a
 //! 2 s tokio interval tick. Keys arrive through ONE long-lived reader
@@ -14,8 +16,9 @@
 //! pane's two fields while editing), `Enter` submits and `Esc` cancels
 //! back to view mode.
 //!
-//! The terminal is restored on every exit path — normal quit, error, and
-//! panic (a panic hook restores it before the default hook prints).
+//! The terminal is restored on every exit path — normal quit, error,
+//! panic (a panic hook restores it before the default hook prints), and
+//! external SIGINT/SIGTERM (stage 10, P2-5).
 
 use std::io::{self, Stdout};
 use std::time::Duration;
@@ -181,6 +184,33 @@ async fn event_loop(
         }
     });
 
+    // P2-5: an external SIGINT/SIGTERM must take the same exit path as
+    // the Ctrl+C key, or the terminal stays in raw mode + the alternate
+    // screen. A unix-only task watches both signals and pings
+    // `signal_notify`; the select! branch in the loop below turns the
+    // ping into `state.quit`, so `run` restores the terminal as usual.
+    // On non-unix targets nothing ever pings the notify and the branch
+    // stays inert.
+    let signal_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        // Registration failure must not leave the terminal behind: it
+        // propagates through the error path, which restores it.
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let notify = std::sync::Arc::clone(&signal_notify);
+        // Single-shot: the first signal wins — after quit the loop
+        // exits anyway. The task is cancelled at runtime drop, which
+        // happens after `run` has restored the terminal.
+        let _signal_task = tokio::spawn(async move {
+            tokio::select! {
+                _ = interrupt.recv() => { notify.notify_one(); }
+                _ = terminate.recv() => { notify.notify_one(); }
+            }
+        });
+    }
+
     // P2-1: draw ONE frame BEFORE the cold-start refresh — against a
     // blackholed (non-refusing) port the refresh can take the full 30 s
     // deadline, and the user must see the UI with its status line
@@ -196,7 +226,9 @@ async fn event_loop(
     let mut secondary_field = false;
 
     loop {
-        terminal.draw(|frame| ui::draw(&state, frame))?;
+        // P2-7: pass the two-field focus so the active input field is
+        // marked and the cursor sits in it while editing.
+        terminal.draw(|frame| ui::draw_with_focus(&state, frame, secondary_field))?;
         if state.quit {
             break;
         }
@@ -219,6 +251,12 @@ async fn event_loop(
                     // Field focus belongs to the previous pane only.
                     secondary_field = false;
                 }
+            }
+            // P2-5: external SIGINT/SIGTERM (unix) — quit through the
+            // normal path so `run` restores the terminal. On non-unix
+            // the notify is never pinged and this branch never fires.
+            _ = signal_notify.notified() => {
+                state.quit = true;
             }
         }
     }

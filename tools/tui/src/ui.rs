@@ -11,9 +11,13 @@
 //! - contacts show the 16-byte hex [`dto::key_fingerprint`], never the
 //!   raw key arrays;
 //! - read-only panes carry a `read-only` hint;
-//! - the exchange and network panes are honest stubs and say `stub`.
+//! - the exchange and network panes are honest stubs and say `stub`;
+//! - while a two-field pane (send / contacts) is edited, the active
+//!   field is marked with a `>` title marker and bold style, and the
+//!   terminal cursor sits in it, so the Up/Down field toggle is
+//!   visible (stage 10, P2-7).
 
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph, Tabs, Wrap};
@@ -24,6 +28,16 @@ use crate::dto;
 
 /// Render one frame: tab bar, focused pane, status line, help overlay.
 pub fn draw(app: &AppState, frame: &mut Frame) {
+    draw_with_focus(app, frame, false);
+}
+
+/// Render one frame with the two-field pane focus known: while the
+/// Send/Contacts pane is being edited, the active field is marked and
+/// the terminal cursor is placed inside it (stage 10, P2-7), so the
+/// Up/Down field toggle is visible. `secondary_field` selects the
+/// second field of a two-field pane; it is meaningless everywhere else
+/// and inert unless [`AppState::editing`].
+pub fn draw_with_focus(app: &AppState, frame: &mut Frame, secondary_field: bool) {
     let rows = Layout::vertical([
         Constraint::Length(1), // tab bar
         Constraint::Min(0),    // focused pane
@@ -35,8 +49,8 @@ pub fn draw(app: &AppState, frame: &mut Frame) {
     match app.tab {
         Tab::Identity => draw_identity(app, frame, rows[1]),
         Tab::Status => draw_status(app, frame, rows[1]),
-        Tab::Contacts => draw_contacts(app, frame, rows[1]),
-        Tab::Send => draw_send(app, frame, rows[1]),
+        Tab::Contacts => draw_contacts(app, frame, rows[1], app.editing, secondary_field),
+        Tab::Send => draw_send(app, frame, rows[1], app.editing, secondary_field),
         Tab::Inbox => draw_inbox(app, frame, rows[1]),
         Tab::Read => draw_read(app, frame, rows[1]),
         Tab::Dht => draw_dht(app, frame, rows[1]),
@@ -124,10 +138,36 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     horizontal[1]
 }
 
-/// A bordered one-line input field showing the current value.
-fn input_field<'a>(label: &'a str, value: &'a str) -> Paragraph<'a> {
-    Paragraph::new(Line::from(value.to_string()))
-        .block(Block::bordered().title(format!(" {label} ")))
+/// A bordered one-line input field showing the current value. The
+/// active field — while a two-field pane is edited (stage 10, P2-7) —
+/// carries a `>` marker on its title and a bold style, so the Up/Down
+/// field toggle is visible at a glance.
+fn input_field<'a>(label: &'a str, value: &'a str, active: bool) -> Paragraph<'a> {
+    let title = if active {
+        format!(" > {label} ")
+    } else {
+        format!(" {label} ")
+    };
+    let mut field = Paragraph::new(Line::from(value.to_string()))
+        .block(Block::bordered().title(title));
+    if active {
+        field = field.style(Style::new().add_modifier(Modifier::BOLD));
+    }
+    field
+}
+
+/// Place the terminal cursor at the end of `value` inside the bordered
+/// input field occupying `area` (stage 10, P2-7): the border consumes
+/// the first row and column, and the caret follows the text, clamped
+/// to the field's inner width. ratatui shows the cursor after the
+/// frame when a position is set (and hides it otherwise).
+fn set_field_cursor(frame: &mut Frame, area: Rect, value: &str) {
+    let inner_width = area.width.saturating_sub(2);
+    let offset = (value.chars().count() as u16).min(inner_width.saturating_sub(1));
+    frame.set_cursor_position(Position {
+        x: area.x.saturating_add(1).saturating_add(offset),
+        y: area.y.saturating_add(1),
+    });
 }
 
 /// Render `lines` as a wrapped paragraph filling `area`.
@@ -174,7 +214,7 @@ fn draw_identity(app: &AppState, frame: &mut Frame, area: Rect) {
     }
     render_lines(frame, rows[0], lines);
     frame.render_widget(
-        input_field("new identity name", &app.inputs.identity_name),
+        input_field("new identity name", &app.inputs.identity_name, false),
         rows[1],
     );
 }
@@ -216,7 +256,9 @@ fn draw_status(app: &AppState, frame: &mut Frame, area: Rect) {
 }
 
 /// Contacts pane: fingerprint per contact, never the raw key arrays.
-fn draw_contacts(app: &AppState, frame: &mut Frame, area: Rect) {
+/// While editing (stage 10, P2-7) the active input field — address or
+/// display name — is marked and carries the terminal cursor.
+fn draw_contacts(app: &AppState, frame: &mut Frame, area: Rect, editing: bool, secondary: bool) {
     let block = Block::bordered().title(" contacts ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -255,18 +297,38 @@ fn draw_contacts(app: &AppState, frame: &mut Frame, area: Rect) {
         lines.push(Line::from("Up/Down: select | Del: remove"));
     }
     render_lines(frame, rows[0], lines);
+    // P2-7: while editing, the active field is marked and the cursor
+    // sits in it, so the Up/Down field toggle is visible.
     frame.render_widget(
-        input_field("dark address to add", &app.inputs.contact_address),
+        input_field(
+            "dark address to add",
+            &app.inputs.contact_address,
+            editing && !secondary,
+        ),
         rows[1],
     );
     frame.render_widget(
-        input_field("display name (optional)", &app.inputs.contact_name),
+        input_field(
+            "display name (optional)",
+            &app.inputs.contact_name,
+            editing && secondary,
+        ),
         rows[2],
     );
+    if editing {
+        let (field_area, field_value) = if secondary {
+            (rows[2], app.inputs.contact_name.as_str())
+        } else {
+            (rows[1], app.inputs.contact_address.as_str())
+        };
+        set_field_cursor(frame, field_area, field_value);
+    }
 }
 
 /// Send pane: address + text inputs; the result shows `circuit_hops`.
-fn draw_send(app: &AppState, frame: &mut Frame, area: Rect) {
+/// While editing (stage 10, P2-7) the active input field — address or
+/// text — is marked and carries the terminal cursor.
+fn draw_send(app: &AppState, frame: &mut Frame, area: Rect, editing: bool, secondary: bool) {
     let block = Block::bordered().title(" send ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -296,11 +358,28 @@ fn draw_send(app: &AppState, frame: &mut Frame, area: Rect) {
         }
     }
     render_lines(frame, rows[0], lines);
+    // P2-7: while editing, the active field is marked and the cursor
+    // sits in it, so the Up/Down field toggle is visible.
     frame.render_widget(
-        input_field("recipient dark address", &app.inputs.send_address),
+        input_field(
+            "recipient dark address",
+            &app.inputs.send_address,
+            editing && !secondary,
+        ),
         rows[1],
     );
-    frame.render_widget(input_field("message text", &app.inputs.send_text), rows[2]);
+    frame.render_widget(
+        input_field("message text", &app.inputs.send_text, editing && secondary),
+        rows[2],
+    );
+    if editing {
+        let (field_area, field_value) = if secondary {
+            (rows[2], app.inputs.send_text.as_str())
+        } else {
+            (rows[1], app.inputs.send_address.as_str())
+        };
+        set_field_cursor(frame, field_area, field_value);
+    }
 }
 
 /// Inbox pane: oldest first (the order the node returns), numbered with
@@ -358,7 +437,7 @@ fn draw_read(app: &AppState, frame: &mut Frame, area: Rect) {
     }
     render_lines(frame, rows[0], lines);
     frame.render_widget(
-        input_field("1-based index", &app.inputs.read_index),
+        input_field("1-based index", &app.inputs.read_index, false),
         rows[1],
     );
 }
@@ -454,6 +533,7 @@ fn draw_dark(app: &AppState, frame: &mut Frame, area: Rect) {
         input_field(
             "domain to check (empty = register)",
             &app.inputs.dark_domain,
+            false,
         ),
         rows[1],
     );
@@ -765,5 +845,65 @@ mod tests {
         app.show_help = false;
         let text = render(&app);
         assert!(!text.contains("toggle this help"));
+    }
+
+    /// Render `app` with a known two-field focus into a 100x30
+    /// TestBackend and return the buffer rows (stage 10, P2-7).
+    fn render_rows_focused(app: &AppState, secondary: bool) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("TestBackend");
+        terminal
+            .draw(|frame| draw_with_focus(app, frame, secondary))
+            .expect("draw into TestBackend");
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(WIDTH as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn active_field_is_marked_while_editing() {
+        // P2-7: on the two-field panes the active field carries a `>`
+        // title marker while editing; the inactive field stays
+        // unmarked, and view mode (editing = false) marks nothing — so
+        // `--dump` frames and the plain `draw` path are unchanged.
+        let mut app = AppState::new("127.0.0.1", 19090);
+        app.tab = Tab::Send;
+        app.editing = true;
+
+        let text = render_rows_focused(&app, false).join("\n");
+        assert!(
+            text.contains("> recipient dark address"),
+            "the primary field must be marked while it is active"
+        );
+        assert!(
+            !text.contains("> message text"),
+            "the inactive field must not be marked"
+        );
+
+        let text = render_rows_focused(&app, true).join("\n");
+        assert!(
+            text.contains("> message text"),
+            "the secondary field must be marked while it is active"
+        );
+        assert!(!text.contains("> recipient dark address"));
+
+        // View mode marks nothing, even with the focus flag set.
+        app.editing = false;
+        let text = render_rows_focused(&app, true).join("\n");
+        assert!(!text.contains("> recipient dark address"));
+        assert!(!text.contains("> message text"));
+
+        // The contacts pane marks the same way: address first, name
+        // second.
+        app.tab = Tab::Contacts;
+        app.editing = true;
+        let text = render_rows_focused(&app, false).join("\n");
+        assert!(text.contains("> dark address to add"));
+        assert!(!text.contains("> display name"));
+        let text = render_rows_focused(&app, true).join("\n");
+        assert!(text.contains("> display name"));
+        assert!(!text.contains("> dark address to add"));
     }
 }
