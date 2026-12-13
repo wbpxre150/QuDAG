@@ -12,6 +12,7 @@ members = [
     "qudag-wasm",
     "qudag-exchange",
     "tools/bootstrap-server",
+    "tools/tui",
 ]
 resolver = "2"
 

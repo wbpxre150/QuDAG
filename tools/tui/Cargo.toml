@@ -1,0 +1,22 @@
+[package]
+name = "qudag-tui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "ratatui + crossterm terminal UI for the QuDAG node messenger over the loopback JSON-RPC socket"
+
+[[bin]]
+name = "qudag-tui"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+ratatui = "0.29"
+crossterm = "0.28"
