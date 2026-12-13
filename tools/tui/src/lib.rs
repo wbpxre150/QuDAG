@@ -8,4 +8,6 @@
 //! prefix and JSON bodies), exposing identity, contacts, send, inbox, and
 //! read panes plus read-only messenger status views.
 
+pub mod app;
+pub mod dto;
 pub mod rpc;
