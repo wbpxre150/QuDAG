@@ -10,5 +10,6 @@
 
 pub mod app;
 pub mod dto;
+pub mod dump;
 pub mod rpc;
 pub mod ui;

@@ -25,7 +25,7 @@ use crossterm::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 
 use qudag_tui::app::{self, AppState, Msg, Tab};
-use qudag_tui::ui;
+use qudag_tui::{dump, ui};
 
 /// Command-line arguments for the QuDAG terminal UI.
 #[derive(Parser)]
@@ -37,11 +37,56 @@ struct Args {
     /// Port of the node's RPC socket.
     #[arg(long, default_value_t = 9090)]
     rpc_port: u16,
+
+    /// Render one headless frame of the given tab (no TTY) and exit 0.
+    #[arg(long)]
+    dump: Option<TabArg>,
+}
+
+/// One `--dump` target pane: the ten tab names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum TabArg {
+    Identity,
+    Status,
+    Contacts,
+    Send,
+    Inbox,
+    Read,
+    Dht,
+    Dark,
+    Exchange,
+    Network,
+}
+
+impl From<TabArg> for Tab {
+    fn from(arg: TabArg) -> Self {
+        match arg {
+            TabArg::Identity => Tab::Identity,
+            TabArg::Status => Tab::Status,
+            TabArg::Contacts => Tab::Contacts,
+            TabArg::Send => Tab::Send,
+            TabArg::Inbox => Tab::Inbox,
+            TabArg::Read => Tab::Read,
+            TabArg::Dht => Tab::Dht,
+            TabArg::Dark => Tab::Dark,
+            TabArg::Exchange => Tab::Exchange,
+            TabArg::Network => Tab::Network,
+        }
+    }
 }
 
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+    // `--dump <tab>`: headless one-frame render. No terminal, no panic
+    // hook, no poller — node errors land in the frame's status line and
+    // the process still exits 0.
+    if let Some(tab) = args.dump {
+        let rpc = app::RpcAdapter::new(args.rpc_host.clone(), args.rpc_port);
+        let text = dump::render(&rpc, tab.into(), &args.rpc_host, args.rpc_port).await;
+        println!("{text}");
+        return;
+    }
     if let Err(err) = run(&args).await {
         eprintln!("qudag-tui: {err}");
         std::process::exit(1);
