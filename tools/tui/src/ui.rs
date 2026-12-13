@@ -234,9 +234,16 @@ fn draw_contacts(app: &AppState, frame: &mut Frame, area: Rect) {
             "no contacts yet: add one below (address + optional display name).",
         ));
     } else {
-        for contact in &app.contacts {
+        for (index, contact) in app.contacts.iter().enumerate() {
+            // `>` marks the contact Up/Down selects and `Delete` removes
+            // (stage 7, P0-1).
+            let marker = if index == app.contacts_selected {
+                ">"
+            } else {
+                " "
+            };
             lines.push(Line::from(format!(
-                "{} <{}>",
+                "{marker} {} <{}>",
                 contact.display_name, contact.dark_address
             )));
             lines.push(Line::from(format!(
@@ -245,6 +252,7 @@ fn draw_contacts(app: &AppState, frame: &mut Frame, area: Rect) {
             )));
             lines.push(Line::from(format!("  peer id: {}", contact.peer_id)));
         }
+        lines.push(Line::from("Up/Down: select | Del: remove"));
     }
     render_lines(frame, rows[0], lines);
     frame.render_widget(

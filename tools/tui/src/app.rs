@@ -311,6 +311,9 @@ pub struct AppState {
     pub inbox: Vec<InboxEntry>,
     /// Last `messenger_contacts_list` result (plus locally added contacts).
     pub contacts: Vec<Contact>,
+    /// Selected index into [`contacts`](Self::contacts): on the contacts
+    /// tab Up/Down move it and `Delete` removes that contact.
+    pub contacts_selected: usize,
     /// Last `messenger_send` result.
     pub send_result: Option<SendResult>,
     /// Last `messenger_read` result.
@@ -341,6 +344,7 @@ impl AppState {
             status: None,
             inbox: Vec::new(),
             contacts: Vec::new(),
+            contacts_selected: 0,
             send_result: None,
             read_result: None,
             dht: None,
@@ -368,6 +372,9 @@ pub enum Msg {
     Refresh,
     /// Tab key: move to the next tab.
     NextTab,
+    /// `Delete` on the contacts tab: remove the selected contact —
+    /// exactly one `messenger_contacts_remove`, never retried.
+    RemoveContact,
 }
 
 /// Map an [`RpcError`] to readable status-line text (rust-triage §3/§6/§8):
@@ -502,6 +509,31 @@ async fn do_contacts_add(state: &mut AppState, rpc: &dyn MessengerRpc) {
             state.status_line = "contact added".to_string();
             state.inputs.contact_address.clear();
             state.inputs.contact_name.clear();
+        }
+        Err(e) => fail(state, &e),
+    }
+}
+
+/// `Delete` on the contacts tab (P0-1): remove the SELECTED contact.
+/// Exactly one `messenger_contacts_remove` — never retried (write RPC,
+/// scope decision 4). On success the contact leaves `state.contacts` and
+/// the selection is clamped into the shrunken list; a `-32000 "contact
+/// not found: ..."` reply flows through [`map_error`] via [`fail`].
+async fn do_contacts_remove(state: &mut AppState, rpc: &dyn MessengerRpc) {
+    let Some(contact) = state.contacts.get(state.contacts_selected) else {
+        state.status_line = "contacts remove: select a contact first (Up/Down)".to_string();
+        return;
+    };
+    let address = contact.dark_address.clone();
+    match rpc.contacts_remove(address.clone()).await {
+        Ok(()) => {
+            state.contacts.retain(|c| c.dark_address != address);
+            if state.contacts.is_empty() {
+                state.contacts_selected = 0;
+            } else if state.contacts_selected >= state.contacts.len() {
+                state.contacts_selected = state.contacts.len() - 1;
+            }
+            state.status_line = format!("contact removed: {address}");
         }
         Err(e) => fail(state, &e),
     }
@@ -679,6 +711,14 @@ pub async fn update(msg: Msg, state: &mut AppState, rpc: &dyn MessengerRpc) {
         Msg::NextTab => {
             state.tab = state.tab.next();
             state.status_line.clear();
+        }
+        Msg::RemoveContact => {
+            // `Delete` on the contacts tab (P0-1): the list selection
+            // moves with Up/Down; the removal itself is exactly one
+            // `messenger_contacts_remove` call, never retried.
+            if state.tab == Tab::Contacts {
+                do_contacts_remove(state, rpc).await;
+            }
         }
         Msg::Enter => activate(state, rpc).await,
         Msg::Esc => {

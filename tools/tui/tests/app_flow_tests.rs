@@ -484,3 +484,89 @@ async fn inbox_renders_oldest_first() {
     assert!(frame.contains("[unread]"));
     assert!(frame.contains("[read]"));
 }
+
+#[tokio::test]
+async fn contacts_remove_empties_the_list_and_not_found_is_readable() {
+    let node = FakeNode::start().await;
+    node.reply(
+        "messenger_contacts_list",
+        Canned::Result(json!([
+            contact_json("bob.dark", "bob"),
+            contact_json("carol.dark", "carol"),
+        ])),
+    );
+    // The real node answers a successful remove with {"status": "success"}
+    // (rpc_server.rs); a non-null result is what the client accepts.
+    node.reply(
+        "messenger_contacts_remove",
+        Canned::Result(json!({"status": "success"})),
+    );
+
+    let rpc = RpcAdapter::new("127.0.0.1", node.port);
+    let mut state = AppState::new("127.0.0.1", node.port);
+    state.tab = Tab::Contacts;
+    app::update(Msg::Refresh, &mut state, &rpc).await;
+    assert_eq!(state.contacts.len(), 2);
+    assert_eq!(node.count("messenger_contacts_list"), 1);
+
+    // Select the second contact (main.rs's Up/Down binding moves this same
+    // field) and press Delete (Msg::RemoveContact): exactly ONE
+    // messenger_contacts_remove carrying the selected address — no retry,
+    // no duplicate.
+    state.contacts_selected = 1;
+    app::update(Msg::RemoveContact, &mut state, &rpc).await;
+
+    assert_eq!(
+        node.count("messenger_contacts_remove"),
+        1,
+        "exactly one remove request per Delete press"
+    );
+    assert_eq!(
+        node.last_params("messenger_contacts_remove"),
+        json!({"address": "carol.dark"})
+    );
+    assert_eq!(state.contacts.len(), 1);
+    assert_eq!(state.contacts[0].dark_address, "bob.dark");
+    assert_eq!(state.contacts_selected, 0, "selection clamped into the list");
+    assert!(state.status_line.contains("removed"));
+
+    // The removed contact is gone from a real TestBackend render (the
+    // status line still names it, so assert on the rendered list line).
+    let frame = render(&state);
+    assert!(frame.contains("> bob <bob.dark>"));
+    assert!(!frame.contains("carol <carol.dark>"));
+
+    // Remove the last contact: the emptied list is visible in the render.
+    app::update(Msg::RemoveContact, &mut state, &rpc).await;
+    assert_eq!(node.count("messenger_contacts_remove"), 2);
+    assert_eq!(
+        node.last_params("messenger_contacts_remove"),
+        json!({"address": "bob.dark"})
+    );
+    assert!(state.contacts.is_empty());
+    assert_eq!(state.contacts_selected, 0);
+    let frame = render(&state);
+    assert!(frame.contains("no contacts yet"));
+
+    // A -32000 "contact not found: ..." reply flows through map_error:
+    // readable text in the status line and the frame, no panic, and the
+    // contact list is unchanged.
+    node.reply(
+        "messenger_contacts_list",
+        Canned::Result(json!([contact_json("ghost.dark", "ghost")])),
+    );
+    node.reply(
+        "messenger_contacts_remove",
+        Canned::Error(-32000, "contact not found: ghost.dark".to_string()),
+    );
+    app::update(Msg::Refresh, &mut state, &rpc).await;
+    state.contacts_selected = 0;
+    app::update(Msg::RemoveContact, &mut state, &rpc).await;
+
+    assert_eq!(node.count("messenger_contacts_remove"), 3);
+    assert_eq!(state.status_line, "contact not found: ghost.dark");
+    assert_eq!(state.contacts.len(), 1, "the failed remove changed nothing");
+    let frame = render(&state);
+    assert!(frame.contains("contact not found: ghost.dark"));
+    assert!(!state.quit);
+}

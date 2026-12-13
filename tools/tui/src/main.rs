@@ -3,11 +3,12 @@
 //! 2 s tokio interval tick.
 //!
 //! The loop stays thin on purpose: state transitions live in
-//! [`qudag_tui::app::update`]. The only extra wiring is the secondary
-//! input fields (send text, contact display name), which `crate::app`
-//! documents as "set by the stage-4 UI directly": on the send/contacts
-//! panes the arrow keys switch the focused field and printable characters
-//! then go straight into it.
+//! [`qudag_tui::app::update`]. The extra wiring is the contacts-tab list
+//! selection (Up/Down move it, `Delete` removes the selection) and the
+//! secondary input fields (send text, contact display name), which
+//! `crate::app` documents as "set by the stage-4 UI directly": the
+//! focused field is switched with the arrow keys (Left/Right on contacts,
+//! any arrow on send) and printable characters then go straight into it.
 //!
 //! The terminal is restored on every exit path — normal quit, error, and
 //! panic (a panic hook restores it before the default hook prints).
@@ -195,9 +196,11 @@ async fn wait_for_key() -> Option<KeyEvent> {
     }
 }
 
-/// Map one key press to [`app::update`], plus the secondary-field
-/// routing the send/contacts panes need: arrow keys switch the focused
-/// field, printable characters then type into it (`q`/`?` stay global).
+/// Map one key press to [`app::update`], plus the contacts-tab list
+/// selection (Up/Down move it, `Delete` removes the selection) and the
+/// secondary-field routing the send/contacts panes need (Left/Right on
+/// contacts, any arrow on send switches the focused field; printable
+/// characters then type into it; `q`/`?` stay global).
 async fn handle_key(
     key: KeyEvent,
     state: &mut AppState,
@@ -222,9 +225,29 @@ async fn handle_key(
             }
         }
         KeyCode::Tab => app::update(Msg::NextTab, state, rpc).await,
+        KeyCode::Delete => {
+            // The contacts tab's remove affordance (P0-1): exactly one
+            // `messenger_contacts_remove` per press — no retry.
+            if state.tab == Tab::Contacts {
+                app::update(Msg::RemoveContact, state, rpc).await;
+            }
+        }
         KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
-            if matches!(state.tab, Tab::Send | Tab::Contacts) {
-                *secondary_field = !*secondary_field;
+            match state.tab {
+                // Stage 7 interim rule (before edit mode): Up/Down move
+                // the contacts list selection; Left/Right switch the
+                // focused input field.
+                Tab::Contacts => {
+                    if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                        move_contact_selection(state, key.code == KeyCode::Down);
+                    } else {
+                        *secondary_field = !*secondary_field;
+                    }
+                }
+                // The send pane keeps toggling its two fields on every
+                // arrow key until stage 8's edit mode.
+                Tab::Send => *secondary_field = !*secondary_field,
+                _ => {}
             }
         }
         _ => {}
@@ -250,4 +273,18 @@ fn clear_secondary(state: &mut AppState) {
         Tab::Contacts => state.inputs.contact_name.clear(),
         _ => {}
     }
+}
+
+/// Move the contacts list selection up/down, clamped to the list bounds
+/// (stage 7: Up/Down pick the contact `Delete` removes).
+fn move_contact_selection(state: &mut AppState, down: bool) {
+    if state.contacts.is_empty() {
+        return;
+    }
+    let last = state.contacts.len() - 1;
+    state.contacts_selected = if down {
+        state.contacts_selected.saturating_add(1).min(last)
+    } else {
+        state.contacts_selected.saturating_sub(1)
+    };
 }
