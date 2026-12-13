@@ -4,11 +4,12 @@
 //!
 //! The loop stays thin on purpose: state transitions live in
 //! [`qudag_tui::app::update`]. The extra wiring is the contacts-tab list
-//! selection (Up/Down move it, `Delete` removes the selection) and the
-//! secondary input fields (send text, contact display name), which
-//! `crate::app` documents as "set by the stage-4 UI directly": the
-//! focused field is switched with the arrow keys (Left/Right on contacts,
-//! any arrow on send) and printable characters then go straight into it.
+//! selection (Up/Down move it in view mode, `Delete` removes the
+//! selection) and the stage-8 edit mode: `Enter` on a pane with an input
+//! activates it, every printable character — `q`, `?`, `r` included —
+//! then goes into the focused field verbatim (Up/Down toggle between a
+//! pane's two fields while editing), `Enter` submits and `Esc` cancels
+//! back to view mode.
 //!
 //! The terminal is restored on every exit path — normal quit, error, and
 //! panic (a panic hook restores it before the default hook prints).
@@ -197,27 +198,69 @@ async fn wait_for_key() -> Option<KeyEvent> {
 }
 
 /// Map one key press to [`app::update`], plus the contacts-tab list
-/// selection (Up/Down move it, `Delete` removes the selection) and the
-/// secondary-field routing the send/contacts panes need (Left/Right on
-/// contacts, any arrow on send switches the focused field; printable
-/// characters then type into it; `q`/`?` stay global).
+/// selection and the stage-8 edit-mode routing: `Enter` on a pane with
+/// an input activates edit mode (printable characters — `q`, `?`, `r`
+/// included — then go into the focused field verbatim, Up/Down toggle
+/// between its two fields, `Enter` submits, `Esc` cancels); in view
+/// mode `q`/`?`/`r`/Tab keep their global meanings and Up/Down move the
+/// contacts list selection.
 async fn handle_key(
     key: KeyEvent,
     state: &mut AppState,
     secondary_field: &mut bool,
     rpc: &dyn app::MessengerRpc,
 ) {
-    // Ctrl+C is a safety exit: raw mode removes the default signal.
+    // Ctrl+C is a safety exit from BOTH modes: raw mode removes the
+    // default signal.
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         state.quit = true;
         return;
     }
-    match key.code {
-        KeyCode::Char(c) if *secondary_field && !matches!(c, 'q' | '?') => {
-            push_secondary(state, c);
+    if state.editing {
+        // Edit mode (P1-1): the global keys are inert; every printable
+        // character goes into the focused field verbatim.
+        match key.code {
+            KeyCode::Char(c) => {
+                if *secondary_field {
+                    push_secondary(state, c);
+                } else {
+                    app::update(Msg::Char(c), state, rpc).await;
+                }
+            }
+            // `app::update` submits the action and leaves edit mode.
+            KeyCode::Enter => app::update(Msg::Enter, state, rpc).await,
+            KeyCode::Esc => {
+                app::update(Msg::Esc, state, rpc).await;
+                if *secondary_field {
+                    clear_secondary(state);
+                }
+            }
+            // While editing, Up/Down toggle the primary/secondary field
+            // on two-field panes (stage 8 replaces the stage-7 interim
+            // Left/Right rule).
+            KeyCode::Up | KeyCode::Down => {
+                if matches!(state.tab, Tab::Send | Tab::Contacts) {
+                    *secondary_field = !*secondary_field;
+                }
+            }
+            // q / ? / r / Tab / Delete have no meaning while editing.
+            _ => {}
         }
+        return;
+    }
+    // View mode: the stage-4 globals keep working.
+    match key.code {
         KeyCode::Char(c) => app::update(Msg::Char(c), state, rpc).await,
-        KeyCode::Enter => app::update(Msg::Enter, state, rpc).await,
+        KeyCode::Enter => {
+            // Enter on a pane with an input activates edit mode; on a
+            // pane without one it runs the action directly.
+            if app::pane_has_input(state.tab) {
+                state.editing = true;
+                *secondary_field = false;
+            } else {
+                app::update(Msg::Enter, state, rpc).await;
+            }
+        }
         KeyCode::Esc => {
             app::update(Msg::Esc, state, rpc).await;
             if *secondary_field {
@@ -232,23 +275,10 @@ async fn handle_key(
                 app::update(Msg::RemoveContact, state, rpc).await;
             }
         }
-        KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
-            match state.tab {
-                // Stage 7 interim rule (before edit mode): Up/Down move
-                // the contacts list selection; Left/Right switch the
-                // focused input field.
-                Tab::Contacts => {
-                    if matches!(key.code, KeyCode::Up | KeyCode::Down) {
-                        move_contact_selection(state, key.code == KeyCode::Down);
-                    } else {
-                        *secondary_field = !*secondary_field;
-                    }
-                }
-                // The send pane keeps toggling its two fields on every
-                // arrow key until stage 8's edit mode.
-                Tab::Send => *secondary_field = !*secondary_field,
-                _ => {}
-            }
+        // View mode keeps the stage-7 meaning: Up/Down move the
+        // contacts list selection that `Delete` removes.
+        KeyCode::Up | KeyCode::Down if state.tab == Tab::Contacts => {
+            move_contact_selection(state, key.code == KeyCode::Down);
         }
         _ => {}
     }

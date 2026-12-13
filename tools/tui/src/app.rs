@@ -300,6 +300,11 @@ pub struct AppState {
     pub show_help: bool,
     /// `q` was pressed: the event loop should exit.
     pub quit: bool,
+    /// Edit mode (stage 8 / P1-1): `Enter` on a pane with an input
+    /// activates it; while set, every printable character — `q`, `?`,
+    /// `r` included — goes into the focused field verbatim, `Enter`
+    /// submits and returns to view mode, `Esc` cancels.
+    pub editing: bool,
     /// The node answered "no messenger identity": prompt to create one.
     /// Set by any RPC error starting with that phrase; never panics.
     pub needs_identity: bool,
@@ -339,6 +344,7 @@ impl AppState {
             status_line: String::new(),
             show_help: false,
             quit: false,
+            editing: false,
             needs_identity: false,
             identity: None,
             status: None,
@@ -361,12 +367,16 @@ impl AppState {
 pub enum Msg {
     /// A 2 s interval tick.
     Tick,
-    /// A printable character (`?` help, `q` quit, `r` refresh-when-idle,
-    /// anything else types into the focused input line).
+    /// A printable character. In view mode: `?` help, `q` quit, `r`
+    /// refresh-when-idle, anything else types into the focused input
+    /// line. While [`AppState::editing`]: every character — `q`, `?`,
+    /// `r` included — goes into the focused field verbatim.
     Char(char),
-    /// `Enter`: activate the focused tab's action.
+    /// `Enter`: activate the focused tab's action; also leaves edit
+    /// mode (stage 8).
     Enter,
-    /// `Esc`: cancel — clear the focused input line and transient results.
+    /// `Esc`: cancel — clear the focused input line, transient results,
+    /// and edit mode.
     Esc,
     /// `r`: manual refresh of the focused pane (exactly one RPC).
     Refresh,
@@ -424,6 +434,17 @@ fn active_input_mut(state: &mut AppState) -> Option<&mut String> {
         Tab::Dark => Some(&mut state.inputs.dark_domain),
         Tab::Status | Tab::Inbox | Tab::Dht | Tab::Exchange | Tab::Network => None,
     }
+}
+
+/// Whether the pane has a text input that `Enter` can activate for
+/// editing (stage 8): `Enter` in view mode on such a pane enters edit
+/// mode; on the input-less panes it runs the action directly. Mirrors
+/// [`active_input_mut`].
+pub fn pane_has_input(tab: Tab) -> bool {
+    matches!(
+        tab,
+        Tab::Identity | Tab::Send | Tab::Contacts | Tab::Read | Tab::Dark
+    )
 }
 
 /// One `messenger_inbox` call — the only RPC the 2 s tick is allowed to
@@ -710,6 +731,8 @@ pub async fn update(msg: Msg, state: &mut AppState, rpc: &dyn MessengerRpc) {
         Msg::Refresh => refresh_pane(state, rpc).await,
         Msg::NextTab => {
             state.tab = state.tab.next();
+            // Switching tabs always leaves edit mode (stage 8).
+            state.editing = false;
             state.status_line.clear();
         }
         Msg::RemoveContact => {
@@ -720,7 +743,12 @@ pub async fn update(msg: Msg, state: &mut AppState, rpc: &dyn MessengerRpc) {
                 do_contacts_remove(state, rpc).await;
             }
         }
-        Msg::Enter => activate(state, rpc).await,
+        Msg::Enter => {
+            // Submitting the focused pane's action always returns to
+            // view mode (stage 8).
+            activate(state, rpc).await;
+            state.editing = false;
+        }
         Msg::Esc => {
             if let Some(line) = active_input_mut(state) {
                 line.clear();
@@ -728,36 +756,52 @@ pub async fn update(msg: Msg, state: &mut AppState, rpc: &dyn MessengerRpc) {
             state.send_result = None;
             state.read_result = None;
             state.dark_check = None;
+            state.editing = false;
             state.status_line.clear();
         }
-        Msg::Char(c) => match c {
-            'q' => state.quit = true,
-            '?' => state.show_help = !state.show_help,
-            // 'r' refreshes while the focused pane's input is idle, so the
-            // letter can still be typed into messages/names/domains.
-            'r' => {
-                let idle = match state.tab {
-                    Tab::Identity => state.inputs.identity_name.is_empty(),
-                    Tab::Send => {
-                        state.inputs.send_address.is_empty() && state.inputs.send_text.is_empty()
-                    }
-                    Tab::Contacts => state.inputs.contact_address.is_empty(),
-                    Tab::Read => state.inputs.read_index.is_empty(),
-                    Tab::Dark => state.inputs.dark_domain.is_empty(),
-                    Tab::Status | Tab::Inbox | Tab::Dht | Tab::Exchange | Tab::Network => true,
-                };
-                if idle {
-                    refresh_pane(state, rpc).await;
-                } else if let Some(line) = active_input_mut(state) {
-                    line.push('r');
-                }
-            }
-            _ => {
+        Msg::Char(c) => {
+            if state.editing {
+                // Edit mode (stage 8 / P1-1): every printable character —
+                // `q`, `?`, `r` included — goes into the focused field
+                // verbatim; no global key acts while a field is edited.
                 if let Some(line) = active_input_mut(state) {
                     line.push(c);
                 }
+            } else {
+                match c {
+                    'q' => state.quit = true,
+                    '?' => state.show_help = !state.show_help,
+                    // 'r' refreshes while the focused pane's input is
+                    // idle, so the letter can still be typed into
+                    // messages/names/domains.
+                    'r' => {
+                        let idle = match state.tab {
+                            Tab::Identity => state.inputs.identity_name.is_empty(),
+                            Tab::Send => {
+                                state.inputs.send_address.is_empty()
+                                    && state.inputs.send_text.is_empty()
+                            }
+                            Tab::Contacts => state.inputs.contact_address.is_empty(),
+                            Tab::Read => state.inputs.read_index.is_empty(),
+                            Tab::Dark => state.inputs.dark_domain.is_empty(),
+                            Tab::Status | Tab::Inbox | Tab::Dht | Tab::Exchange | Tab::Network => {
+                                true
+                            }
+                        };
+                        if idle {
+                            refresh_pane(state, rpc).await;
+                        } else if let Some(line) = active_input_mut(state) {
+                            line.push('r');
+                        }
+                    }
+                    _ => {
+                        if let Some(line) = active_input_mut(state) {
+                            line.push(c);
+                        }
+                    }
+                }
             }
-        },
+        }
     }
 }
 
@@ -1113,7 +1157,7 @@ mod tests {
         let rpc = FakeRpc::new();
         let mut state = AppState::new("127.0.0.1", 19090);
 
-        // '?' toggles help, 'q' quits.
+        // View mode: '?' toggles help, 'q' quits (stage-4 globals).
         update(Msg::Char('?'), &mut state, &rpc).await;
         assert!(state.show_help);
         update(Msg::Char('?'), &mut state, &rpc).await;
@@ -1121,22 +1165,27 @@ mod tests {
         update(Msg::Char('q'), &mut state, &rpc).await;
         assert!(state.quit);
 
-        // Tab cycles through all ten panes in order.
+        // Tab cycles through all ten panes in order; switching tabs
+        // always leaves edit mode (stage 8).
         state.quit = false;
+        state.editing = true;
         let mut seen = Vec::new();
         for _ in 0..10 {
             seen.push(state.tab);
             update(Msg::NextTab, &mut state, &rpc).await;
         }
         assert_eq!(seen, Tab::ALL.to_vec());
+        assert!(!state.editing, "switching tabs leaves edit mode");
 
         // 'r' refreshes the identity pane with exactly one RPC when idle.
         state.tab = Tab::Identity;
         update(Msg::Char('r'), &mut state, &rpc).await;
         assert_eq!(rpc.count("messenger_identity"), 1);
 
-        // Esc clears the focused input line and transient results.
+        // Esc clears the focused input line and transient results, and
+        // exits edit mode.
         state.tab = Tab::Read;
+        state.editing = true;
         state.inputs.read_index = "3".to_string();
         state.read_result = Some(ReadResult {
             id: "m1".to_string(),
@@ -1147,5 +1196,81 @@ mod tests {
         update(Msg::Esc, &mut state, &rpc).await;
         assert!(state.inputs.read_index.is_empty());
         assert!(state.read_result.is_none());
+        assert!(!state.editing, "Esc cancels edit mode");
+    }
+
+    #[tokio::test]
+    async fn edit_mode_keys_go_to_field() {
+        let rpc = FakeRpc::new();
+        let mut state = AppState::new("127.0.0.1", 19090);
+
+        // P1-1: while editing, `q`/`?`/`r` are ordinary characters.
+        // "quad.dark" starts with a 'q' — typing it must not quit the
+        // app, and no RPC may be issued.
+        state.tab = Tab::Contacts;
+        state.editing = true;
+        for c in "quad.dark".chars() {
+            update(Msg::Char(c), &mut state, &rpc).await;
+        }
+        assert_eq!(state.inputs.contact_address, "quad.dark");
+        assert!(!state.quit, "'q' must not quit while editing");
+        assert!(!state.show_help, "'?' must not open help while editing");
+        assert_eq!(rpc.total_calls(), 0, "typing must issue no RPC");
+
+        // "relay.dark" starts with an 'r' — the first character must
+        // survive into the field instead of triggering a refresh.
+        state.tab = Tab::Send;
+        state.editing = true;
+        for c in "relay.dark".chars() {
+            update(Msg::Char(c), &mut state, &rpc).await;
+        }
+        assert_eq!(state.inputs.send_address, "relay.dark");
+        assert!(!state.quit);
+        assert!(!state.show_help);
+        assert_eq!(rpc.total_calls(), 0, "an 'r'-initial value must not refresh");
+
+        // '?' also lands in the field verbatim.
+        state.tab = Tab::Read;
+        state.editing = true;
+        update(Msg::Char('?'), &mut state, &rpc).await;
+        assert_eq!(state.inputs.read_index, "?");
+        assert!(!state.show_help);
+        assert_eq!(rpc.total_calls(), 0);
+
+        // Enter in edit mode submits the pane's action and returns to
+        // view mode — exactly one send, never retried.
+        state.tab = Tab::Send;
+        state.editing = true;
+        state.inputs.send_text = "hello".to_string();
+        *rpc.send.lock().expect("fake not poisoned") = Ok(SendResult {
+            message_id: "m1".to_string(),
+            circuit_hops: vec!["hop1".to_string()],
+        });
+        update(Msg::Enter, &mut state, &rpc).await;
+        assert!(!state.editing, "Enter submits and returns to view mode");
+        assert_eq!(rpc.count("messenger_send"), 1);
+    }
+
+    #[tokio::test]
+    async fn view_mode_globals_still_work() {
+        let rpc = FakeRpc::new();
+        let mut state = AppState::new("127.0.0.1", 19090);
+
+        // View mode (editing = false): the stage-4 globals keep their
+        // meanings — scope decision 7 preserved.
+        update(Msg::Char('?'), &mut state, &rpc).await;
+        assert!(state.show_help);
+        update(Msg::Char('?'), &mut state, &rpc).await;
+        assert!(!state.show_help);
+
+        update(Msg::Char('r'), &mut state, &rpc).await;
+        assert_eq!(
+            rpc.count("messenger_identity"),
+            1,
+            "'r' refreshes the focused pane"
+        );
+
+        update(Msg::Char('q'), &mut state, &rpc).await;
+        assert!(state.quit, "'q' quits in view mode");
     }
 }
