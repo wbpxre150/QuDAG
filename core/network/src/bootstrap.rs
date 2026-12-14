@@ -8,12 +8,23 @@
 //! rejection). Fail-closed: an unreachable server or a server error response
 //! produces an error; with `bootstrap_fail_open = true` (dev opt-in) a failed
 //! fetch yields an empty list instead.
+//!
+//! The endpoint is plaintext and unauthenticated, so the client bounds its
+//! trust: a single server's peer list is capped at `MAX_BOOTSTRAP_PEERS`, and
+//! unparseable entries are warned+skipped instead of failing the fetch.
 
 use libp2p::Multiaddr;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tracing::warn;
+
+/// Maximum number of peers accepted from a single bootstrap server.
+///
+/// The bootstrap endpoint is unsigned plaintext, so a hostile or compromised
+/// server must not be able to force an unbounded `kademlia.add_address` +
+/// `swarm.dial` storm; any single server's peer list is capped at this size.
+pub const MAX_BOOTSTRAP_PEERS: usize = 64;
 
 /// Bootstrap server JSON response: `{"peers":[…],"count":N,"ttl_seconds":…}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -48,10 +59,6 @@ pub enum BootstrapError {
     /// Response JSON could not be parsed
     #[error("bootstrap server {server} returned invalid JSON: {message}")]
     InvalidResponse { server: String, message: String },
-
-    /// A peer multiaddr in the response could not be parsed
-    #[error("invalid multiaddr in bootstrap response: {addr}: {message}")]
-    InvalidMultiaddr { addr: String, message: String },
 }
 
 /// HTTP bootstrap client for querying bootstrap servers.
@@ -149,15 +156,17 @@ impl BootstrapClient {
             }
         })?;
 
-        let mut peers = Vec::with_capacity(parsed.peers.len());
-        for addr_str in &parsed.peers {
-            let addr: Multiaddr = addr_str.parse::<Multiaddr>().map_err(|e| {
-                BootstrapError::InvalidMultiaddr {
-                    addr: addr_str.clone(),
-                    message: e.to_string(),
-                }
-            })?;
-            peers.push(addr);
+        // Cap before parsing so a hostile or oversized response cannot drive
+        // unbounded parsing, memory, or downstream dial work.
+        let mut peers = Vec::with_capacity(parsed.peers.len().min(MAX_BOOTSTRAP_PEERS));
+        for addr_str in parsed.peers.into_iter().take(MAX_BOOTSTRAP_PEERS) {
+            match addr_str.parse::<Multiaddr>() {
+                Ok(addr) => peers.push(addr),
+                Err(e) => warn!(
+                    "Skipping unparseable peer entry from bootstrap server {}: {} ({})",
+                    server, addr_str, e
+                ),
+            }
         }
 
         Ok(peers)

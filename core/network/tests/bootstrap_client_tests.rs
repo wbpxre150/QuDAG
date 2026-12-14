@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use qudag_bootstrap_server::health_registry::HealthRegistry;
 use qudag_bootstrap_server::server::{router, AppState};
-use qudag_network::bootstrap::{fetch_bootstrap_peers, BootstrapClient, BootstrapError};
+use qudag_network::bootstrap::{
+    fetch_bootstrap_peers, BootstrapClient, BootstrapError, MAX_BOOTSTRAP_PEERS,
+};
 use qudag_network::p2p::{NetworkConfig, P2PNode};
 
 /// Build an AppState and serve it on an ephemeral port; return the base URL
@@ -130,4 +132,79 @@ async fn test_malformed_json_returns_invalid_response() {
         "expected InvalidResponse, got: {:?}",
         err
     );
+}
+
+/// Serve `body` as JSON at `/bootstrap` on an ephemeral port; return the base URL.
+async fn spawn_json_server(body: String) -> String {
+    let app = axum::Router::new().route(
+        "/bootstrap",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move {
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{}", addr)
+}
+
+#[tokio::test]
+async fn test_bootstrap_peer_list_capped_at_max() {
+    // A hostile (or merely oversized) response must not be trusted beyond the cap.
+    let peer_strs: Vec<String> = (0..100)
+        .map(|i| format!("/ip4/127.0.0.1/tcp/{}", 40000 + i))
+        .collect();
+    let body = serde_json::json!({
+        "peers": peer_strs,
+        "count": peer_strs.len(),
+        "ttl_seconds": 300
+    })
+    .to_string();
+
+    let url = spawn_json_server(body).await;
+    let client = BootstrapClient::new(vec![url], Duration::from_secs(10)).unwrap();
+    let peers = client.get_bootstrap_peers(3).await.unwrap();
+
+    assert_eq!(
+        peers.len(),
+        MAX_BOOTSTRAP_PEERS,
+        "client must cap a single server's peer list"
+    );
+    assert_eq!(peers.len(), 64);
+    // The first MAX_BOOTSTRAP_PEERS entries win, order preserved.
+    assert_eq!(peers[0].to_string(), "/ip4/127.0.0.1/tcp/40000");
+    assert_eq!(peers[63].to_string(), "/ip4/127.0.0.1/tcp/40063");
+}
+
+#[tokio::test]
+async fn test_unparseable_peer_entries_skipped() {
+    // Two valid entries around one malformed string: the malformed entry is
+    // warned+skipped and the fetch still succeeds with the valid peers.
+    let body = serde_json::json!({
+        "peers": [
+            "/ip4/127.0.0.1/tcp/18081",
+            "not-a-valid-multiaddr",
+            "/ip4/127.0.0.1/tcp/18082"
+        ],
+        "count": 3,
+        "ttl_seconds": 300
+    })
+    .to_string();
+
+    let url = spawn_json_server(body).await;
+    let client = BootstrapClient::new(vec![url], Duration::from_secs(10)).unwrap();
+    let peers = client.get_bootstrap_peers(3).await.unwrap();
+
+    assert_eq!(peers.len(), 2, "malformed entry must be skipped, not fatal");
+    assert_eq!(peers[0].to_string(), "/ip4/127.0.0.1/tcp/18081");
+    assert_eq!(peers[1].to_string(), "/ip4/127.0.0.1/tcp/18082");
 }

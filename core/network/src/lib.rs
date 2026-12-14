@@ -36,7 +36,7 @@ pub mod types;
 
 pub use dark_resolver::{DarkDomainRecord, DarkResolver, DarkResolverError};
 pub use dht_client::P2PDhtAdapter;
-pub use bootstrap::{BootstrapClient, BootstrapError, BootstrapResponse};
+pub use bootstrap::{BootstrapClient, BootstrapError, BootstrapResponse, MAX_BOOTSTRAP_PEERS};
 pub use dht_validation::{
     ValidationConfig, ValidationError, ValidationMetrics, ValidationResult,
     ValidatingRecordStore,
