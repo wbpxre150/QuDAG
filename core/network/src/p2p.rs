@@ -210,8 +210,6 @@ pub struct NetworkConfig {
     /// Peers are fetched from these servers at startup and added to Kademlia
     /// and dialed explicitly. Fail-closed by default (see `bootstrap_fail_open`).
     pub bootstrap_servers: Vec<String>,
-    /// ML-DSA public keys (raw bytes) that bootstrap servers must sign with
-    pub bootstrap_server_keys: Vec<Vec<u8>>,
     /// Dev-only opt-out of fail-closed behavior: when true, a failed bootstrap
     /// fetch does not abort startup (empty list is used instead).
     /// Defaults to **false** — fail closed.
@@ -273,7 +271,6 @@ impl Default for NetworkConfig {
             max_dht_record_size: 10_000,
             dht_put_quorum: kad::Quorum::Majority,
             bootstrap_servers: vec![],
-            bootstrap_server_keys: vec![],
             bootstrap_fail_open: false,
             relay_port: crate::relay_service::DEFAULT_RELAY_PORT,
             relay_peer_id: None,

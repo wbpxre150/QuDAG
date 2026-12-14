@@ -27,8 +27,6 @@ pub struct NodeConfig {
     pub initial_peers: Vec<String>,
     /// Bootstrap server URLs to fetch peers from at startup
     pub bootstrap_servers: Vec<String>,
-    /// ML-DSA public keys (raw bytes) pinned for bootstrap server signatures
-    pub bootstrap_server_keys: Vec<Vec<u8>>,
     /// Dev-only: continue with an empty list if all bootstrap servers fail
     pub bootstrap_fail_open: bool,
     /// Relay-service listen port (the second swarm every node runs)
@@ -41,22 +39,6 @@ pub struct NodeConfig {
     pub testnet: bool,
     /// JSON-RPC server port (messenger service)
     pub rpc_port: u16,
-}
-
-/// Parse a pinned bootstrap-server key (hex or base64).
-fn parse_bootstrap_key(raw: &str) -> Result<Vec<u8>, String> {
-    if let Ok(bytes) = hex::decode(raw) {
-        return Ok(bytes);
-    }
-    use base64::{engine::general_purpose, Engine as _};
-    general_purpose::STANDARD
-        .decode(raw)
-        .map_err(|e| format!("invalid bootstrap-server-key '{}': {}", raw, e))
-}
-
-/// Parse repeated key flags into raw key bytes.
-fn parse_bootstrap_keys(raw: &[String]) -> Result<Vec<Vec<u8>>, String> {
-    raw.iter().map(|k| parse_bootstrap_key(k)).collect()
 }
 
 #[derive(Parser)]
@@ -96,13 +78,9 @@ enum Commands {
         #[arg(long = "peer")]
         peers: Vec<String>,
 
-        /// Bootstrap server URL (ML-DSA-signed; may be repeated)
+        /// Bootstrap server URL (may be repeated)
         #[arg(long = "bootstrap-server")]
         bootstrap_server: Vec<String>,
-
-        /// Pinned ML-DSA public key for bootstrap servers (hex or base64; may be repeated)
-        #[arg(long = "bootstrap-server-key")]
-        bootstrap_server_key: Vec<String>,
 
         /// Dev-only opt-out of fail-closed bootstrap: start with an empty peer
         /// list if all bootstrap servers are unreachable (never default)
@@ -176,10 +154,6 @@ enum Commands {
         /// Bootstrap server URL (may be repeated)
         #[arg(long = "bootstrap-server")]
         bootstrap_server: Vec<String>,
-
-        /// Pinned ML-DSA public key for bootstrap servers (hex or base64; may be repeated)
-        #[arg(long = "bootstrap-server-key")]
-        bootstrap_server_key: Vec<String>,
 
         /// Dev-only opt-out of fail-closed bootstrap
         #[arg(long = "bootstrap-fail-open")]
@@ -910,7 +884,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             log_level,
             peers,
             bootstrap_server,
-            bootstrap_server_key,
             bootstrap_fail_open,
             relay_port,
             advertise_host,
@@ -940,7 +913,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         false,
                         qudag_cli::node_manager::BootstrapFlags {
                             servers: bootstrap_server,
-                            keys: bootstrap_server_key,
                             fail_open: bootstrap_fail_open,
                             relay_port,
                             relay,
@@ -964,7 +936,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     max_peers: 50,
                     initial_peers: peers,
                     bootstrap_servers: bootstrap_server,
-                    bootstrap_server_keys: parse_bootstrap_keys(&bootstrap_server_key)?,
                     bootstrap_fail_open,
                     relay_port,
                     advertise_host,
@@ -1044,7 +1015,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             peer,
             bootstrap_server,
-            bootstrap_server_key,
             bootstrap_fail_open,
             relay_port,
             advertise_host,
@@ -1061,7 +1031,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_peers: 50,
                 initial_peers: peer,
                 bootstrap_servers: bootstrap_server,
-                bootstrap_server_keys: parse_bootstrap_keys(&bootstrap_server_key)?,
                 bootstrap_fail_open,
                 relay_port,
                 advertise_host,
@@ -2343,7 +2312,6 @@ advertise_host: node_config.advertise_host,
         bootstrap_peers: node_config.initial_peers.clone(),
         max_connections: node_config.max_peers,
         bootstrap_servers: node_config.bootstrap_servers.clone(),
-        bootstrap_server_keys: node_config.bootstrap_server_keys.clone(),
         bootstrap_fail_open: node_config.bootstrap_fail_open,
         relay_port: node_config.relay_port,
         relay_peer_id: Some(relay_peer_id),
