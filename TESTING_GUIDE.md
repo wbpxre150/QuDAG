@@ -16,8 +16,8 @@ features are real:
 
 The CLI talks to the running node over a **loopback JSON-RPC server** (`--rpc-port`,
 default 9090) — it never opens the data directory itself. Besides the network you get
-a real encrypted password vault, ML-DSA fingerprinting, a signed bootstrap server, and
-peer bookkeeping. The `exchange` commands are demo stubs. There is a real TUI
+a real encrypted password vault, ML-DSA fingerprinting, an unsigned DHT bootstrap
+server, and peer bookkeeping. The `exchange` commands are demo stubs. There is a real TUI
 (`qudag-tui`, §15) that drives the same messenger RPCs as the CLI.
 
 Everything below marked **Verified** was run end-to-end on this machine (the LAN
@@ -38,7 +38,7 @@ This produces the only two binaries you need:
 | Binary | Purpose |
 |---|---|
 | `target/debug/qudag` | The main CLI: node, messenger, addresses, vault, peers, MCP |
-| `target/debug/qudag-bootstrap-server` | Signed peer-directory server |
+| `target/debug/qudag-bootstrap-server` | Unsigned HTTP bootstrap server (a real DHT participant) |
 
 Notes:
 - The `qudag` binary comes from `tools/cli` (not the `qudag/` library dir, and not
@@ -428,133 +428,132 @@ Rules that will bite you:
 
 ---
 
-## 7. Bootstrap server: create one, then join several messenger CLIs (Verified)
+## 7. Bootstrap server: start one, then join nodes with nothing but its URL (Verified)
 
-`qudag-bootstrap-server` is a **signed peer directory**: an HTTP endpoint whose JSON
-responses are signed with ML-DSA, plus its own small libp2p swarm. Nodes pin the
-server's public key and **reject unsigned or badly-signed responses** (fail-closed), so
-the directory cannot be spoofed by a machine in the middle.
+`qudag-bootstrap-server` is a **single unsigned HTTP endpoint that is also a real
+Kademlia DHT participant**. `GET /` and `GET /bootstrap` both answer with a random set
+of live peers:
+
+```json
+{"peers":["/ip4/192.168.0.16/tcp/18230/p2p/12D3KooW…", …],"count":3,"ttl_seconds":300}
+```
+
+No signing key, no pinning, no signature fields — a one-peer answer is ~123 bytes
+where the old signed envelope was ~10.8 KB with zero peers. A node joins with nothing
+but `--bootstrap-server http://host:port`.
 
 Two things follow from how it is built, and both matter for the recipe:
 
-- The directory lists **only peers that joined the server's p2p port**. A brand-new
-  server returns `bootstrap_peers: []`.
-- It always also advertises **its own** multiaddr, which is
-  `/ip4/0.0.0.0/tcp/<p2p-port>/p2p/<server-peer-id>` — an unspecified address that
-  cannot be dialled.
-
-So a fresh server with nobody joined gives a client a list it cannot use: the node
-starts ("Successfully retrieved 1 bootstrap peers") and then sits alone. **Seed the
-directory by pointing one node at the server's p2p port**, and every later node gets
-real, dialable addresses. That is the whole trick, and the steps below are the
-verified sequence.
+- **Cold start.** A brand-new server with no seeds serves
+  `{"peers":[],"count":0,"ttl_seconds":300}` until a node connects to it or you supply
+  `--peer` / `--bootstrap-url`. Run the first server with `--advertise-host` (and
+  optionally `--peer`) so nodes have something to dial.
+- The server is a real DHT participant: seeded with `--peer`, it dials the node,
+  ingests it via identify, and serves its real dialable multiaddr plus its LAN address.
 
 ### 7.1 Build and start the server
 
 ```bash
 cargo build -p qudag-bootstrap-server
 target/debug/qudag-bootstrap-server \
-  --http-port 8080 --p2p-port 4001 --data-dir ./bsdata
+  --http-port 8080 --p2p-port 4001 --data-dir ./bsdata \
+  --advertise-host <PUBLIC_IP_OR_DNS>
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--http-port` | `8080` | the signed directory endpoint (`/health`, `/bootstrap`) |
-| `--p2p-port` | `4001` | the server's libp2p swarm — **nodes join the directory here** |
-| `--data-dir` | `./data` | keys and state; the signing key is generated on first start |
-| `--ttl-seconds` | `300` | TTL advertised in `/bootstrap` responses |
-| `--bootstrap-mode-threshold` | `10` | while the registry holds fewer than this many peers, `bootstrap_mode` is `true` and **every** connected peer is advertised; at or above it only healthy peers (score ≥ 2) are, and it never switches back |
+| `--http-port` | `8080` | the HTTP endpoint (`/`, `/bootstrap`, `/health`) |
+| `--p2p-port` | `4001` | the server's libp2p/Kademlia swarm port |
+| `--data-dir` | `./data` | persisted state; it holds only `p2p_keypair.bin` (mode 0600) — there is no signing key any more |
+| `--log-level` | `info` | `trace`, `debug`, `info`, `warn`, `error` |
+| `--ttl-seconds` | `300` | TTL echoed in `/bootstrap` responses (advisory) |
+| `--bootstrap-mode-threshold` | `10` | connected peers required before leaving bootstrap mode |
+| `--advertise-host` | — | IP literal or DNS name advertised as the server's own address; `0.0.0.0`/`::` are rejected at startup |
+| `--peer` | — | seed peer multiaddr (repeatable) |
+| `--bootstrap-url` | — | upstream bootstrap HTTP URL to chain seeds from (repeatable, best-effort) |
 
-Keys land in `./bsdata` on first start (`mldsa_signing.key`, `p2p_keypair.bin`, mode
-0600). Keep the data dir — a new one means a new signing key and every pinned node
-starts rejecting the responses.
+Readiness — the server logs, in order:
 
-### 7.2 Pin the signing key (and read the server's peer id)
+```
+Bootstrap server PeerID: 12D3KooW…
+Advertising own address: /ip4/<host>/tcp/4001/p2p/12D3KooW…
+kademlia bootstrap query started
+bootstrap server listening on http://0.0.0.0:8080
+```
+
+Grep the last line for readiness; `/health` answers as soon as it appears.
+
+### 7.2 Read the directory: health and the peer list
 
 ```bash
 curl -s http://127.0.0.1:8080/health
-#   {"status":"waiting_for_peers","peer_count":0,"connected_peers":0,
-#    "healthy_peers":0,"bootstrap_mode":true}
+#   {"status":"bootstrapping","peer_count":2,"connected_peers":2}
+# (a virgin server reports "waiting_for_peers"; otherwise healthy/degraded/unhealthy)
 
-KEY=$(curl -s 'http://127.0.0.1:8080/bootstrap?count=5' \
-  | python3 -c 'import sys,json;print(json.load(sys.stdin)["signing_public_key"])')
-SRV=$(curl -s 'http://127.0.0.1:8080/bootstrap?count=5' \
-  | python3 -c 'import sys,json;print(json.load(sys.stdin)["server_peer_id"])')
+curl -s 'http://127.0.0.1:8080/bootstrap?count=3' | python3 -m json.tool
+#   {
+#     "peers": ["/ip4/192.168.0.16/tcp/18230/p2p/12D3KooW…", …],
+#     "count": 3,
+#     "ttl_seconds": 300
+#   }
+
+curl -s http://127.0.0.1:8080/ | python3 -m json.tool   # identical body at "/"
 ```
 
-The key is the full ML-DSA public key as hex (~3.9 KB), not a short fingerprint — keep
-it in a variable or a file, not on a command line you retype. `--bootstrap-server-key`
-accepts hex or base64.
+- `GET /` and `GET /bootstrap` return the same body; `?count=N` is honoured
+  (default 3, invalid → 400 `{"error":"invalid_count"}`).
+- `peers` is a **random** sample of connected peers, with the server's own advertised
+  address (from `--advertise-host`) prepended when set.
+- An empty directory is HTTP 200, not an error:
+  `{"peers":[],"count":0,"ttl_seconds":300}`.
 
-A virgin server looks like this:
+### 7.3 Join a node with only `--bootstrap-server`
 
-```json
-{
-  "bootstrap_peers": [],
-  "server_multiaddrs": ["/ip4/0.0.0.0/tcp/4001/p2p/12D3KooWAD3…"],
-  "peer_count_available": 0,
-  "server_peer_id": "12D3KooWAD3…",
-  "bootstrap_mode": true,
-  "ttl_seconds": 300
-}
-```
-
-### 7.3 Seed the directory with your relay
-
-Start the relay with **both** the bootstrap server **and** an explicit `--peer` to the
-server's *p2p* port (note: `--p2p-port`, not `--http-port`). This one line is what puts
-a real address into the directory:
+There is no key to fetch and no pin to compare — a node trusts the server it was
+pointed at. Verified join, with nothing else:
 
 ```bash
-qudag start --relay --testnet \
-  --port 8000 --relay-port 8001 --rpc-port 9090 \
-  --data-dir ./data-relay \
-  --bootstrap-server http://<BS_HOST>:8080 --bootstrap-server-key "$KEY" \
-  --peer /ip4/<BS_HOST>/tcp/4001/p2p/$SRV
+qudag start --port 18220 --relay-port 18221 --rpc-port 19091 \
+  --data-dir ./data-a --advertise-host 127.0.0.1 \
+  --bootstrap-server http://127.0.0.1:8080
 ```
 
-The directory now advertises the relay's observed address instead of nothing:
+Verified log line: `Successfully retrieved 3 bootstrap peers`, and the node reached
+**4 connected peers** — no `--peer`, no key.
+
+`--bootstrap-server` is repeatable (run several servers). `--bootstrap-fail-open` is
+the dev-only opt-out: start with an empty peer list if all servers are unreachable; it
+should never be used on a real network.
+
+### 7.4 Seed a cold server: `--peer` and `--bootstrap-url`
+
+A virgin server serves `{"peers":[],"count":0,"ttl_seconds":300}` until it has
+something to discover. Point it at one running node's p2p port:
 
 ```bash
-curl -s 'http://127.0.0.1:8080/bootstrap?count=5' | python3 -m json.tool
-#   "bootstrap_peers": ["/ip4/192.168.0.16/tcp/18210/p2p/12D3KooWFME…"]
-curl -s http://127.0.0.1:8080/health
-#   {"status":"bootstrapping","peer_count":2,"connected_peers":2,
-#    "healthy_peers":2,"bootstrap_mode":true}
+target/debug/qudag-bootstrap-server \
+  --http-port 8080 --p2p-port 4001 --data-dir ./bsdata \
+  --advertise-host <PUBLIC_IP_OR_DNS> \
+  --peer /ip4/<NODE_HOST>/tcp/<NODE_P2P_PORT>/p2p/<NODE_PEER_ID>
 ```
 
-(`peer_count` counts the peers that joined the directory — here the relay and a second
-node; the server itself is not one of them.) The recorded address is whatever
-the server observed for that connection, which can be a LAN IP even when you seeded
-over loopback — that is still dialable from any machine that can route to it.
+The server dials the seed, ingests it via identify, and from then on serves its real
+dialable multiaddr. Verified: seeded with
+`--peer /ip4/127.0.0.1/tcp/18230/p2p/<node-id>`, the server dialed the node and served
+it plus its LAN address. A seed multiaddr missing `/p2p/<PeerId>` is a hard startup
+error naming the expected format.
 
-### 7.4 Join the rest of the messenger CLIs
-
-Every other node needs **only** the bootstrap server and the pinned key — no `--peer`:
+Chain seeds from an existing server instead (best-effort — a fetch failure only warns):
 
 ```bash
-# alice
-qudag start --port 8000 --relay-port 8001 --rpc-port 19090 \
-  --data-dir ./data-alice --advertise-host <LAN_IP_ALICE> \
-  --bootstrap-server http://<BS_HOST>:8080 --bootstrap-server-key "$KEY"
-
-# bob
-qudag start --port 8000 --relay-port 8001 --rpc-port 19091 \
-  --data-dir ./data-bob --advertise-host <LAN_IP_BOB> \
-  --bootstrap-server http://<BS_HOST>:8080 --bootstrap-server-key "$KEY"
+target/debug/qudag-bootstrap-server \
+  --http-port 8081 --p2p-port 4002 --data-dir ./bsdata-b \
+  --bootstrap-url http://127.0.0.1:8080/bootstrap
 ```
 
-Verified log line on each:
-
-```
-Querying bootstrap server 1/1: http://127.0.0.1:8080
-Successfully retrieved 2 bootstrap peers from http://127.0.0.1:8080
-```
-
-`--bootstrap-server` and `--bootstrap-server-key` are repeatable (run several servers
-and pin every key). With no pinned key, every response is rejected and startup aborts;
-`--bootstrap-fail-open` is the dev-only opt-out and should never be used on a real
-network.
+Seeding is optional on a reachable network: the server walks the DHT on its own (a
+random-target `get_closest_peers` every 60 s) and dials peers it discovers, so an
+internet-facing server fills its directory over time.
 
 ### 7.5 Verify the mesh before messaging
 
@@ -566,7 +565,7 @@ qudag messenger status --rpc-port 19091      # bob
 Each client must show **at least 2 connected peers** (the relay and the other client)
 before `send` can build a circuit. If a client sees only the relay, add
 `--peer /ip4/<other-LAN-IP>/tcp/8000/p2p/<OTHER_LOCAL_PEER_ID>` to it, or restart it —
-the directory is read once at startup, so a node started before the relay was seeded
+the peer list is read once at startup, so a node started before the server was seeded
 never learns it.
 
 ### 7.6 Use the messenger CLI on each node
@@ -593,8 +592,8 @@ qudag messenger inbox --rpc-port 19091
 qudag messenger read 1 --rpc-port 19091
 ```
 
-Verified end to end on a bootstrap-only mesh (relay seeded, both clients joined via
-the directory):
+Verified end to end on a messenger mesh built from bootstrap-joined nodes (the join is
+now keyless — §7.3; everything below the peer list is unchanged):
 
 ```
 ✓ alice.dark is registered          (on bob, Signature: verified)
@@ -614,47 +613,36 @@ node, `--rpc-port 19091` to bob's. Keys, tabs and the headless `--dump` mode are
 
 ### 7.7 Single-host variant (all ports on one box)
 
-Give every process its own ports and data dir, and seed the relay over loopback:
+Give every process its own ports and data dir, and advertise loopback so the
+server's own address is dialable:
 
 ```bash
 # server
-target/debug/qudag-bootstrap-server --http-port 8080 --p2p-port 4001 --data-dir ./scratch/bs
-KEY=$(curl -s 'http://127.0.0.1:8080/bootstrap?count=5' \
-  | python3 -c 'import sys,json;print(json.load(sys.stdin)["signing_public_key"])')
-SRV=$(curl -s 'http://127.0.0.1:8080/bootstrap?count=5' \
-  | python3 -c 'import sys,json;print(json.load(sys.stdin)["server_peer_id"])')
+target/debug/qudag-bootstrap-server --http-port 18080 --p2p-port 14001 \
+  --data-dir ./scratch/bs --advertise-host 127.0.0.1
 
-# relay: seeded, so the directory has something real to hand out
-qudag start --port 18210 --relay-port 18211 --rpc-port 9091 \
-  --data-dir ./scratch/bs-relay --relay --testnet \
-  --bootstrap-server http://127.0.0.1:8080 --bootstrap-server-key "$KEY" \
-  --peer /ip4/127.0.0.1/tcp/4001/p2p/$SRV
-
-# clients: bootstrap only
+# nodes: bootstrap only — nothing else
 qudag start --port 18220 --relay-port 18221 --rpc-port 19091 \
-  --data-dir ./scratch/bs-alice \
-  --bootstrap-server http://127.0.0.1:8080 --bootstrap-server-key "$KEY"
+  --data-dir ./scratch/bs-a --advertise-host 127.0.0.1 \
+  --bootstrap-server http://127.0.0.1:18080
 qudag start --port 18230 --relay-port 18231 --rpc-port 19092 \
-  --data-dir ./scratch/bs-bob \
-  --bootstrap-server http://127.0.0.1:8080 --bootstrap-server-key "$KEY"
+  --data-dir ./scratch/bs-b --advertise-host 127.0.0.1 \
+  --bootstrap-server http://127.0.0.1:18080
 ```
 
-Verified: `/bootstrap` returned the relay's real address, `/health` reported
-`peer_count: 2`, and the bootstrap-only client listed the relay among its connected
-peers. Stop each process by its own PID — `qudag stop` (graceful) is unimplemented and
-`stop --force` pgrep-matches unrelated processes.
+Verified: a node started exactly this way logged `Successfully retrieved 3 bootstrap
+peers` and reached 4 connected peers; `/bootstrap` served live dialable multiaddrs and
+`/health` reported the connections. Stop each process by its own PID — `qudag stop`
+(graceful) is unimplemented and `stop --force` pgrep-matches unrelated processes.
 
 ### 7.8 What the bootstrap server does *not* do
 
-- **It is a directory, not a peer.** Its own advertised multiaddr is `0.0.0.0` and it
-  is not a QuDAG node, so it can never be an onion-circuit intermediate. Circuits still
-  need a real relay (7.3) plus the recipient.
-- **It does not relay traffic or store messages.** Only `.dark` records live in the
-  DHT; the server just hands out peer addresses.
-- **It does not learn peers by itself.** A node that never dials the server's p2p port
-  never appears in `bootstrap_peers`, which is why 7.3 exists.
-- **The list is read once at startup.** A node started before the directory was seeded
-  will not learn those peers later; restart it or pass `--peer`.
+- **It is a DHT participant, but not a QuDAG node.** It discovers peers over Kademlia
+  and serves them, but it can never be an onion-circuit intermediate, does not store
+  `.dark` records, and does not relay messages. Circuits still need a real relay (§2)
+  plus the recipient.
+- **The list a node gets is read once at startup.** A node started before the server
+  had peers will not learn those peers later; restart it or pass `--peer`.
 - mDNS is on by default, so on a flat LAN nodes sometimes find each other before the
   bootstrap list matters. That makes bootstrap look optional in a lab and essential
   across VLANs, where multicast does not cross.
@@ -785,9 +773,9 @@ Logs to stderr, JSON-RPC to stdout. Most tools return hardcoded mock data; only
 | `✗ Invalid domain format` on `address resolve` | Use `name.dark` — resolve requires the suffix. |
 | `✗ … not addressed to …` in a node log | The message was encrypted for a different identity than the node's. Re-create the contact on the sender. |
 | `--peer multiaddr … is missing the /p2p/<PeerId> component` | Append `/p2p/<Local peer ID>`. |
-| Node aborts at startup with bootstrap errors | Fail-closed: wrong/missing `--bootstrap-server-key`, or server unreachable. |
-| `Successfully retrieved 1 bootstrap peers` but the node sees no real peers | That one peer is the server's own `/ip4/0.0.0.0/…` self-advert. Nobody has joined the directory yet — seed it (§7.3). |
-| `/bootstrap` returns `"bootstrap_peers": []` | Same cause: the directory only lists peers that dialled the server's **p2p** port. Start the relay with `--peer /ip4/<BS_HOST>/tcp/<p2p-port>/p2p/<server_peer_id>` (§7.3). |
+| Node aborts at startup with bootstrap errors | Fail-closed: every `--bootstrap-server` URL was unreachable. `--bootstrap-fail-open` is the dev-only opt-out that starts with an empty peer list instead (§7.3). |
+| `Successfully retrieved 1 bootstrap peers` but the node sees no real peers | The server's directory is still cold — seed it with `--peer` / `--bootstrap-url` (§7.4), and run the first server with `--advertise-host` so its own address is in the list. |
+| `/bootstrap` returns `{"peers":[],"count":0,…}` | Cold start: HTTP 200 with an empty list until a node joins the server's DHT or you seed it (§7.4). Not an error. |
 | A node never learns a peer that joined the directory later | The list is read once at startup. Restart the node or pass `--peer` explicitly. |
 | Port already in use | Each node on one machine needs unique `--port`, `--relay-port`, `--rpc-port`, `--data-dir`. |
 | Want stricter address policy on an untrusted network | `QUDAG_STRICT_PEER_ADDRESSES=1` makes contacts' loopback/private/link-local addresses non-dialable (default keeps them for LAN/single-host runs). |
@@ -917,6 +905,6 @@ most one RPC for the pane it renders; the stub tabs issue none.
 11. **Privacy proof:** on the relay, `grep -c "hello from the LAN" relay.log` → `0`,
     and `grep -c "onion relay" relay.log` → `1` (§5).
 12. **Optional:** DHT `address register`/`resolve` across nodes (§6); bootstrap server
-    with a pinned key (§7); `vault init` + `vault add demo/me --generate` (§8);
+    (§7); `vault init` + `vault add demo/me --generate` (§8);
     `address fingerprint --data test` (§9).
 13. **Reset:** Ctrl+C all nodes; `rm -rf ./data-* ./bsdata` to start clean.

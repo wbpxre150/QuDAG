@@ -230,8 +230,10 @@ curl https://qudag-testnet-node1.fly.dev/health | jq
 # View node metrics
 curl https://qudag-testnet-node1.fly.dev/metrics
 
-# Connect your QuDAG node to testnet
-qudag start --bootstrap-peers /dns4/qudag-testnet-node1.fly.dev/tcp/4001
+# Connect your QuDAG node to the network via a bootstrap server
+# (unsigned — there is no key to pin; --bootstrap-server is repeatable)
+qudag start --bootstrap-server http://<bootstrap-host>:<port>
+# Optional: --peer <multiaddr> for explicit seeds; --bootstrap-fail-open is dev-only
 
 # Access MCP server for AI integration (HTTPS - recommended)
 curl https://qudag-testnet-node1.fly.dev/mcp | jq

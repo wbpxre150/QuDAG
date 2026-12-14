@@ -9,7 +9,7 @@ pub const HTTP_LISTEN_ADDR: &str = "0.0.0.0";
 
 /// Command-line arguments for the bootstrap server.
 #[derive(Parser, Debug, Clone)]
-#[command(name = "qudag-bootstrap-server", about = "ML-DSA-signed, fail-closed HTTP bootstrap service for QuDAG", long_about = None)]
+#[command(name = "qudag-bootstrap-server", about = "Unsigned, fail-closed HTTP bootstrap service for QuDAG", long_about = None)]
 pub struct Args {
     /// HTTP port to listen on
     #[arg(long, default_value = "8080")]

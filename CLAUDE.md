@@ -15,7 +15,7 @@
 - `./claude-flow --help`: Show all available commands
 
 ## QuDAG CLI Operations
-- `qudag start [--port 8080] [--bootstrap-peers <peers>]`: Start QuDAG node
+- `qudag start [--port 8080] [--bootstrap-server <url>]`: Start QuDAG node (bootstrap servers are unsigned; no key pinning)
 - `qudag peer list`: List connected peers
 - `qudag peer connect <multiaddr>`: Connect to specific peer
 - `qudag address generate [--type quantum|shadow|onion]`: Generate addresses
@@ -160,7 +160,7 @@ Available SPARC modes: orchestrator, coder, researcher, tdd, architect, reviewer
 ## Network Operations
 
 ### Peer Management
-- `qudag peer bootstrap --seeds <seed-nodes>`: Bootstrap with seed nodes
+- `qudag start --bootstrap-server http://host:port`: Join the network via a bootstrap server (repeatable; `--bootstrap-fail-open` is dev-only)
 - `qudag peer connect <multiaddr>`: Connect to specific peer
 - `qudag peer disconnect <peer-id>`: Disconnect from peer
 - `qudag peer ban <peer-id>`: Ban malicious peer
