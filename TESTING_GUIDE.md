@@ -17,7 +17,8 @@ features are real:
 The CLI talks to the running node over a **loopback JSON-RPC server** (`--rpc-port`,
 default 9090) — it never opens the data directory itself. Besides the network you get
 a real encrypted password vault, ML-DSA fingerprinting, a signed bootstrap server, and
-peer bookkeeping. The `exchange` commands are demo stubs, and there is **no TUI**.
+peer bookkeeping. The `exchange` commands are demo stubs. There is a real TUI
+(`qudag-tui`, §15) that drives the same messenger RPCs as the CLI.
 
 Everything below marked **Verified** was run end-to-end on this machine (the LAN
 topology in §2–§5 was verified as three nodes on one host; the only difference on real
@@ -207,7 +208,8 @@ circuits fail even though both nodes look healthy.
 Gotchas:
 - Use the `Local peer ID:` (P2P swarm) everywhere. The `Relay Peer:` ID cannot serve
   DHT requests and causes quorum failures.
-- A running node only learns peers from `--peer` at startup or from bootstrap servers;
+- A running node only learns peers from `--peer` at startup or from bootstrap servers
+  (§7 — a bootstrap directory has to be seeded before it can hand out addresses);
   it does **not** read `~/.qudag/peers.json` (that belongs to the `peer` CLI, §10).
 - Ignore `Failed to reserve circuit on relay …` and `UnsupportedProtocols` warnings —
   benign noise.
@@ -426,44 +428,236 @@ Rules that will bite you:
 
 ---
 
-## 7. Signed bootstrap server (Verified)
+## 7. Bootstrap server: create one, then join several messenger CLIs (Verified)
 
-`qudag-bootstrap-server` is an HTTP directory of peers whose responses are signed with
-ML-DSA. Nodes pin the server's key and **reject unsigned/badly-signed responses**
-(fail-closed).
+`qudag-bootstrap-server` is a **signed peer directory**: an HTTP endpoint whose JSON
+responses are signed with ML-DSA, plus its own small libp2p swarm. Nodes pin the
+server's public key and **reject unsigned or badly-signed responses** (fail-closed), so
+the directory cannot be spoofed by a machine in the middle.
+
+Two things follow from how it is built, and both matter for the recipe:
+
+- The directory lists **only peers that joined the server's p2p port**. A brand-new
+  server returns `bootstrap_peers: []`.
+- It always also advertises **its own** multiaddr, which is
+  `/ip4/0.0.0.0/tcp/<p2p-port>/p2p/<server-peer-id>` — an unspecified address that
+  cannot be dialled.
+
+So a fresh server with nobody joined gives a client a list it cannot use: the node
+starts ("Successfully retrieved 1 bootstrap peers") and then sits alone. **Seed the
+directory by pointing one node at the server's p2p port**, and every later node gets
+real, dialable addresses. That is the whole trick, and the steps below are the
+verified sequence.
+
+### 7.1 Build and start the server
 
 ```bash
+cargo build -p qudag-bootstrap-server
 target/debug/qudag-bootstrap-server \
   --http-port 8080 --p2p-port 4001 --data-dir ./bsdata
 ```
 
-Keys are generated on first start into `./bsdata` (`mldsa_signing.key`,
-`p2p_keypair.bin`, mode 0600).
+| Flag | Default | Meaning |
+|---|---|---|
+| `--http-port` | `8080` | the signed directory endpoint (`/health`, `/bootstrap`) |
+| `--p2p-port` | `4001` | the server's libp2p swarm — **nodes join the directory here** |
+| `--data-dir` | `./data` | keys and state; the signing key is generated on first start |
+| `--ttl-seconds` | `300` | TTL advertised in `/bootstrap` responses |
+| `--bootstrap-mode-threshold` | `10` | while the registry holds fewer than this many peers, `bootstrap_mode` is `true` and **every** connected peer is advertised; at or above it only healthy peers (score ≥ 2) are, and it never switches back |
+
+Keys land in `./bsdata` on first start (`mldsa_signing.key`, `p2p_keypair.bin`, mode
+0600). Keep the data dir — a new one means a new signing key and every pinned node
+starts rejecting the responses.
+
+### 7.2 Pin the signing key (and read the server's peer id)
 
 ```bash
 curl -s http://127.0.0.1:8080/health
-KEY=$(curl -s 'http://127.0.0.1:8080/bootstrap?count=3' \
+#   {"status":"waiting_for_peers","peer_count":0,"connected_peers":0,
+#    "healthy_peers":0,"bootstrap_mode":true}
+
+KEY=$(curl -s 'http://127.0.0.1:8080/bootstrap?count=5' \
   | python3 -c 'import sys,json;print(json.load(sys.stdin)["signing_public_key"])')
-
-qudag start --port 8000 --relay-port 8001 --data-dir ./data-c \
-  --advertise-host <LAN_IP_C> \
-  --bootstrap-server http://<LAN_IP_BS>:8080 --bootstrap-server-key "$KEY"
+SRV=$(curl -s 'http://127.0.0.1:8080/bootstrap?count=5' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["server_peer_id"])')
 ```
 
-Verified log output:
+The key is the full ML-DSA public key as hex (~3.9 KB), not a short fingerprint — keep
+it in a variable or a file, not on a command line you retype. `--bootstrap-server-key`
+accepts hex or base64.
+
+A virgin server looks like this:
+
+```json
+{
+  "bootstrap_peers": [],
+  "server_multiaddrs": ["/ip4/0.0.0.0/tcp/4001/p2p/12D3KooWAD3…"],
+  "peer_count_available": 0,
+  "server_peer_id": "12D3KooWAD3…",
+  "bootstrap_mode": true,
+  "ttl_seconds": 300
+}
+```
+
+### 7.3 Seed the directory with your relay
+
+Start the relay with **both** the bootstrap server **and** an explicit `--peer` to the
+server's *p2p* port (note: `--p2p-port`, not `--http-port`). This one line is what puts
+a real address into the directory:
+
+```bash
+qudag start --relay --testnet \
+  --port 8000 --relay-port 8001 --rpc-port 9090 \
+  --data-dir ./data-relay \
+  --bootstrap-server http://<BS_HOST>:8080 --bootstrap-server-key "$KEY" \
+  --peer /ip4/<BS_HOST>/tcp/4001/p2p/$SRV
+```
+
+The directory now advertises the relay's observed address instead of nothing:
+
+```bash
+curl -s 'http://127.0.0.1:8080/bootstrap?count=5' | python3 -m json.tool
+#   "bootstrap_peers": ["/ip4/192.168.0.16/tcp/18210/p2p/12D3KooWFME…"]
+curl -s http://127.0.0.1:8080/health
+#   {"status":"bootstrapping","peer_count":2,"connected_peers":2,
+#    "healthy_peers":2,"bootstrap_mode":true}
+```
+
+(`peer_count` counts the peers that joined the directory — here the relay and a second
+node; the server itself is not one of them.) The recorded address is whatever
+the server observed for that connection, which can be a LAN IP even when you seeded
+over loopback — that is still dialable from any machine that can route to it.
+
+### 7.4 Join the rest of the messenger CLIs
+
+Every other node needs **only** the bootstrap server and the pinned key — no `--peer`:
+
+```bash
+# alice
+qudag start --port 8000 --relay-port 8001 --rpc-port 19090 \
+  --data-dir ./data-alice --advertise-host <LAN_IP_ALICE> \
+  --bootstrap-server http://<BS_HOST>:8080 --bootstrap-server-key "$KEY"
+
+# bob
+qudag start --port 8000 --relay-port 8001 --rpc-port 19091 \
+  --data-dir ./data-bob --advertise-host <LAN_IP_BOB> \
+  --bootstrap-server http://<BS_HOST>:8080 --bootstrap-server-key "$KEY"
+```
+
+Verified log line on each:
 
 ```
-Querying bootstrap server 1/1: http://<LAN_IP_BS>:8080
-Successfully retrieved 1 bootstrap peers from http://<LAN_IP_BS>:8080
+Querying bootstrap server 1/1: http://127.0.0.1:8080
+Successfully retrieved 2 bootstrap peers from http://127.0.0.1:8080
 ```
 
-Notes:
-- `--bootstrap-server` and `--bootstrap-server-key` are repeatable (key: hex or
-  base64). With no pinned key every response is rejected and startup aborts.
-- `--bootstrap-fail-open` is a dev-only opt-out.
-- **Caveat (observed):** the server advertises its own multiaddr as
-  `/ip4/0.0.0.0/tcp/4001/…`, which is not dialable. The signed *list* of peers is
-  what matters; treat the server as a directory, not a peer.
+`--bootstrap-server` and `--bootstrap-server-key` are repeatable (run several servers
+and pin every key). With no pinned key, every response is rejected and startup aborts;
+`--bootstrap-fail-open` is the dev-only opt-out and should never be used on a real
+network.
+
+### 7.5 Verify the mesh before messaging
+
+```bash
+qudag messenger status --rpc-port 19090      # alice
+qudag messenger status --rpc-port 19091      # bob
+```
+
+Each client must show **at least 2 connected peers** (the relay and the other client)
+before `send` can build a circuit. If a client sees only the relay, add
+`--peer /ip4/<other-LAN-IP>/tcp/8000/p2p/<OTHER_LOCAL_PEER_ID>` to it, or restart it —
+the directory is read once at startup, so a node started before the relay was seeded
+never learns it.
+
+### 7.6 Use the messenger CLI on each node
+
+Every `messenger` command is an RPC call to the node it runs beside, so you select the
+node with `--rpc-port` (`--rpc-port` may go before or after the subcommand):
+
+```bash
+# each node: create + publish its identity
+qudag messenger identity --name alice --rpc-port 19090
+qudag messenger identity --name bob   --rpc-port 19091
+qudag messenger dark register --rpc-port 19090
+qudag messenger dark register --rpc-port 19091
+
+# cross-check the record came over the network and its signature verified
+qudag messenger dark check alice.dark --rpc-port 19091
+
+# alice: contact + send
+qudag messenger contacts add bob.dark --rpc-port 19090
+qudag messenger send bob.dark "hello over bootstrap" --rpc-port 19090
+
+# bob: receive + decrypt
+qudag messenger inbox --rpc-port 19091
+qudag messenger read 1 --rpc-port 19091
+```
+
+Verified end to end on a bootstrap-only mesh (relay seeded, both clients joined via
+the directory):
+
+```
+✓ alice.dark is registered          (on bob, Signature: verified)
+✓ Contact added (keys verified via DHT record signature)
+✓ Message sent to bob.dark
+  Circuit hops: 12D3KooWFME…(relay) -> 12D3KooWDPv…(bob)
+Inbox (1):
+  #1  1797235562  alice.dark                unread
+From: alice.dark
+hello over bootstrap
+✓ Message #1 marked as read
+```
+
+The TUI works the same way: `target/debug/qudag-tui --rpc-port 19090` talks to alice's
+node, `--rpc-port 19091` to bob's. Keys, tabs and the headless `--dump` mode are in
+§15.
+
+### 7.7 Single-host variant (all ports on one box)
+
+Give every process its own ports and data dir, and seed the relay over loopback:
+
+```bash
+# server
+target/debug/qudag-bootstrap-server --http-port 8080 --p2p-port 4001 --data-dir ./scratch/bs
+KEY=$(curl -s 'http://127.0.0.1:8080/bootstrap?count=5' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["signing_public_key"])')
+SRV=$(curl -s 'http://127.0.0.1:8080/bootstrap?count=5' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["server_peer_id"])')
+
+# relay: seeded, so the directory has something real to hand out
+qudag start --port 18210 --relay-port 18211 --rpc-port 9091 \
+  --data-dir ./scratch/bs-relay --relay --testnet \
+  --bootstrap-server http://127.0.0.1:8080 --bootstrap-server-key "$KEY" \
+  --peer /ip4/127.0.0.1/tcp/4001/p2p/$SRV
+
+# clients: bootstrap only
+qudag start --port 18220 --relay-port 18221 --rpc-port 19091 \
+  --data-dir ./scratch/bs-alice \
+  --bootstrap-server http://127.0.0.1:8080 --bootstrap-server-key "$KEY"
+qudag start --port 18230 --relay-port 18231 --rpc-port 19092 \
+  --data-dir ./scratch/bs-bob \
+  --bootstrap-server http://127.0.0.1:8080 --bootstrap-server-key "$KEY"
+```
+
+Verified: `/bootstrap` returned the relay's real address, `/health` reported
+`peer_count: 2`, and the bootstrap-only client listed the relay among its connected
+peers. Stop each process by its own PID — `qudag stop` (graceful) is unimplemented and
+`stop --force` pgrep-matches unrelated processes.
+
+### 7.8 What the bootstrap server does *not* do
+
+- **It is a directory, not a peer.** Its own advertised multiaddr is `0.0.0.0` and it
+  is not a QuDAG node, so it can never be an onion-circuit intermediate. Circuits still
+  need a real relay (7.3) plus the recipient.
+- **It does not relay traffic or store messages.** Only `.dark` records live in the
+  DHT; the server just hands out peer addresses.
+- **It does not learn peers by itself.** A node that never dials the server's p2p port
+  never appears in `bootstrap_peers`, which is why 7.3 exists.
+- **The list is read once at startup.** A node started before the directory was seeded
+  will not learn those peers later; restart it or pass `--peer`.
+- mDNS is on by default, so on a flat LAN nodes sometimes find each other before the
+  bootstrap list matters. That makes bootstrap look optional in a lab and essential
+  across VLANs, where multicast does not cross.
 
 ---
 
@@ -568,7 +762,8 @@ Logs to stderr, JSON-RPC to stdout. Most tools return hardcoded mock data; only
 | `network stats`, `network test`, `peer stats` | Not served: the node mounts only the messenger service on its RPC server, so these calls fail (method not found / no network manager attached) |
 | `stop` (graceful) | Not implemented (§11) |
 | `mcp tools` / `mcp resources` / `mcp status` | Hardcoded lists / mock health |
-| Group chat, message history sync, TUI | Not implemented — one-to-one messages only |
+| Group chat, message history sync | Not implemented — one-to-one messages only |
+| TUI features beyond messenger | `qudag-tui` (§15) is real for identity/register, contacts, send, inbox/read and the read-only messenger panes; its `exchange`, `network` and dark `revoke` panes are labelled stubs, and there is no vault pane |
 | wbpxre features not ported | Ephemeral identity pool, flow-control acks, relay metric counters |
 | Root `examples/`, `tests/` | Orphaned dirs, not buildable via cargo |
 
@@ -591,12 +786,116 @@ Logs to stderr, JSON-RPC to stdout. Most tools return hardcoded mock data; only
 | `✗ … not addressed to …` in a node log | The message was encrypted for a different identity than the node's. Re-create the contact on the sender. |
 | `--peer multiaddr … is missing the /p2p/<PeerId> component` | Append `/p2p/<Local peer ID>`. |
 | Node aborts at startup with bootstrap errors | Fail-closed: wrong/missing `--bootstrap-server-key`, or server unreachable. |
+| `Successfully retrieved 1 bootstrap peers` but the node sees no real peers | That one peer is the server's own `/ip4/0.0.0.0/…` self-advert. Nobody has joined the directory yet — seed it (§7.3). |
+| `/bootstrap` returns `"bootstrap_peers": []` | Same cause: the directory only lists peers that dialled the server's **p2p** port. Start the relay with `--peer /ip4/<BS_HOST>/tcp/<p2p-port>/p2p/<server_peer_id>` (§7.3). |
+| A node never learns a peer that joined the directory later | The list is read once at startup. Restart the node or pass `--peer` explicitly. |
 | Port already in use | Each node on one machine needs unique `--port`, `--relay-port`, `--rpc-port`, `--data-dir`. |
 | Want stricter address policy on an untrusted network | `QUDAG_STRICT_PEER_ADDRESSES=1` makes contacts' loopback/private/link-local addresses non-dialable (default keeps them for LAN/single-host runs). |
 
 ---
 
-## 15. Suggested 30-minute LAN test session
+## 15. The TUI (`qudag-tui`) (Verified)
+
+`qudag-tui` is a standalone binary and just **another client of the same loopback RPC**
+the CLI uses — same protocol, same state, same node. It does not open the data dir, so
+you point it at whichever node you want to drive with `--rpc-port`.
+
+### 15.1 Build and run
+
+```bash
+cargo build -p qudag-tui
+target/debug/qudag-tui --rpc-port 19090     # alice's node
+target/debug/qudag-tui --rpc-port 19091     # bob's node
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--rpc-host` | `127.0.0.1` | the node binds loopback only, so this rarely changes |
+| `--rpc-port` | `9090` | which node to drive |
+| `--dump <tab>` | — | headless: print one frame and exit (§15.5) |
+
+It needs a real terminal (crossterm raw mode + alternate screen). One instance drives
+one node; run a second instance with the other port to watch both sides.
+
+### 15.2 Keys
+
+| Key | View mode | Edit mode (a field is being typed into) |
+|---|---|---|
+| `Tab` | next tab | inert |
+| `Enter` | start editing the pane's input, or run the action on a read-only pane | submit the action, return to view mode |
+| `Esc` | cancel / clear the focused input | clear the field, leave edit mode |
+| `r` | refresh the focused pane | types `r` |
+| `?` | toggle help overlay | types `?` |
+| `q` | quit | types `q` |
+| `Up`/`Down` | Contacts: move the list selection | Send/Contacts: switch address ⇄ text (address ⇄ display name) |
+| `Delete` | Contacts: remove the selected contact | inert |
+| `Ctrl+C` | quit (also on `SIGINT`/`SIGTERM`; the terminal is always restored) | quit |
+
+The split matters: **characters only reach a field while you are editing**, so press
+`Enter` first. That is what lets you type `quad.dark` or a message containing `q`
+without quitting — in view mode those same letters are globals.
+
+### 15.3 The ten tabs
+
+| Tab | What it does | Source |
+|---|---|---|
+| `identity` | shows `dark_address`, peer id, key fingerprint; types a name to create `name.dark` | `messenger_identity` |
+| `status` | node role, connected peers, circuits, dropped inbound | `messenger_status` (read-only) |
+| `contacts` | list with fingerprints; add by address (+ optional display name); `Delete` removes | `messenger_contacts_*` |
+| `send` | address + text; shows message id and `circuit_hops` | `messenger_send` |
+| `inbox` | oldest first, `from` / timestamp / read flag; **auto-refreshes every 2 s while focused** | `messenger_inbox` |
+| `read` | 1-based index → decrypted `plaintext` | `messenger_read` |
+| `dht` | domains registered, last resolve, quorum | `messenger_dht_metrics` (read-only) |
+| `dark` | registration status, domain check, register (empty domain + `Enter`), revoke warning | `messenger_dark_*` |
+| `exchange` | **stub** — no real data source | none |
+| `network` | **stub** — the node exposes no real network manager | none |
+
+Fingerprints are shown, never the raw ML-DSA/ML-KEM key arrays.
+
+### 15.4 A session, end to end
+
+Against the mesh from §7 (or the `--peer` mesh from §2):
+
+1. **identity** — `Tab` to it, type `alice`, `Enter`. Creates and persists `alice.dark`.
+2. **dark** — `Enter` with an empty domain registers; the pane then **re-reads**
+   `messenger_dark_status` and reports what the node actually says (`registered: yes`),
+   even if the register call itself returned `QuorumFailed`.
+3. **contacts** — `Enter`, type `bob.dark`, `Enter` (keys are resolved and
+   signature-verified). `Up`/`Down` select a row, `Delete` removes it.
+4. **send** — `Enter`, type `bob.dark`, `Down`, type the message, `Enter`. The result
+   line shows the message id and the circuit hops (relay → recipient).
+5. **inbox / read** — on the other instance, `Tab` to `inbox` and leave it focused; it
+   polls every 2 s. `Tab` to `read`, type `1`, `Enter` to decrypt the first message.
+
+One gotcha that is by design: **switching tabs does not fetch**. A pane loads on `r`
+or when its own action runs, so press `r` after switching if the pane still says
+"no … loaded yet".
+
+### 15.5 Headless (`--dump`)
+
+```bash
+target/debug/qudag-tui --dump identity --rpc-port 19090
+target/debug/qudag-tui --dump inbox    --rpc-port 19091
+```
+
+Renders one 100×30 frame to stdout and exits 0 — no TTY, scriptable, and safe with no
+node running (the frame shows `node not listening on 127.0.0.1:<port>`). It issues at
+most one RPC for the pane it renders; the stub tabs issue none.
+
+### 15.6 Limits
+
+- One node per instance; there is no multi-node view.
+- The node rate-limits **60 requests/minute per IP** and silently drops the socket when
+  exceeded. The TUI keeps a 50/60 s client budget and refuses further calls with a
+  "rate-limit budget" note; inbox polling alone is 30/min.
+- `exchange`, `network` and dark `revoke` are deliberately stubs (see §13).
+- It is a client only: if the node is down, the status line says so and nothing else
+  happens — no retries on `send` or `dark register` (double delivery is worse than a
+  visible error).
+
+---
+
+## 16. Suggested 30-minute LAN test session
 
 1. **Build** (§1) on all three machines.
 2. **Open ports** 8000/tcp and 8001/tcp (§2.2).

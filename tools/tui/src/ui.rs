@@ -102,15 +102,17 @@ fn draw_help_overlay(frame: &mut Frame) {
         Line::from("qudag-tui"),
         Line::from(""),
         Line::from("Tab        next tab"),
-        Line::from("Enter      run the focused pane's action"),
+        Line::from("Enter      edit the focused input / run the pane action"),
         Line::from("Esc        clear the focused input / cancel"),
-        Line::from("r          refresh the focused pane (when idle)"),
+        Line::from("r          refresh the focused pane (view mode)"),
         Line::from("?          toggle this help"),
-        Line::from("q          quit"),
+        Line::from("q          quit (Ctrl+C also quits)"),
         Line::from(""),
-        Line::from("send / contacts panes: the arrow keys switch between"),
-        Line::from("the two input fields; characters then type into the"),
-        Line::from("focused field."),
+        Line::from("contacts: Up/Down select a row, Delete removes it"),
+        Line::from("send / contacts: while editing, Up/Down switch fields"),
+        Line::from(""),
+        Line::from("press Enter to start typing: q, ? and r then type"),
+        Line::from("into the field instead of acting as shortcuts."),
     ];
     frame.render_widget(
         Paragraph::new(lines)
