@@ -1,4 +1,4 @@
-//! ML-DSA-signed, fail-closed HTTP bootstrap service for QuDAG.
+//! Unsigned, fail-closed HTTP bootstrap service for QuDAG.
 //!
 //! Wires the config, keystore, libp2p swarm (identify + ping + kad), health
 //! registry, connection keeper, and axum HTTP server together.
@@ -12,7 +12,7 @@ use qudag_bootstrap_server::config::{Args, BootstrapServerConfig};
 use qudag_bootstrap_server::connection_keeper::run_connection_keeper;
 use qudag_bootstrap_server::dht_manager::{build_swarm, run_swarm, DhtCommand};
 use qudag_bootstrap_server::health_registry::HealthRegistry;
-use qudag_bootstrap_server::key_store::{load_or_create_p2p_keypair, load_or_create_signing_keypair};
+use qudag_bootstrap_server::key_store::load_or_create_p2p_keypair;
 use qudag_bootstrap_server::server::{router, AppState};
 
 #[tokio::main]
@@ -26,15 +26,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     tracing::info!("Starting QuDAG bootstrap server");
 
-    // Load-or-create the persisted keypairs
-    let signing_keypair = Arc::new(load_or_create_signing_keypair(&config.data_dir)?);
+    // Load-or-create the persisted p2p keypair
     let p2p_keypair = load_or_create_p2p_keypair(&config.data_dir)?;
     let server_peer_id = PeerId::from(p2p_keypair.public());
     tracing::info!("Bootstrap server PeerID: {}", server_peer_id);
 
-    // Build the libp2p swarm (identify + ping + kad) for peer health
-    let (swarm, listen_multiaddr) = build_swarm(p2p_keypair, config.p2p_port)?;
-    let server_multiaddrs = vec![listen_multiaddr];
+    // Build the libp2p swarm (identify + ping + kad) for peer health.
+    // The listen address is never advertised.
+    let (swarm, _listen_multiaddr) = build_swarm(p2p_keypair, config.p2p_port)?;
 
     // Health registry (async lock shared between swarm task and HTTP handlers)
     let health_registry = Arc::new(tokio::sync::RwLock::new(HealthRegistry::with_threshold(
@@ -74,8 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let state = Arc::new(AppState {
         health_registry: health_registry.clone(),
         server_peer_id,
-        server_multiaddrs,
-        signing_keypair: signing_keypair.clone(),
+        own_advertised_addr: Arc::new(tokio::sync::RwLock::new(None)),
         ttl_seconds: config.ttl_seconds,
     });
 

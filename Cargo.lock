@@ -4099,13 +4099,10 @@ name = "qudag-bootstrap-server"
 version = "0.6.0"
 dependencies = [
  "axum",
- "bincode",
  "blake3",
  "clap",
  "futures",
- "hex",
  "libp2p",
- "qudag-crypto",
  "rand 0.8.8",
  "reqwest",
  "serde",

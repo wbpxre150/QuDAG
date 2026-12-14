@@ -6,8 +6,8 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 license.workspace = true
-description = "ML-DSA-signed, fail-closed HTTP bootstrap service for QuDAG"
-keywords = ["p2p", "bootstrap", "ml-dsa", "http"]
+description = "Unsigned, fail-closed HTTP bootstrap service for QuDAG"
+keywords = ["p2p", "bootstrap", "http"]
 categories = ["network-programming"]
 
 [[bin]]
@@ -24,11 +24,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 blake3 = { workspace = true }
 zeroize = { workspace = true }
-bincode = { workspace = true }
-hex = { workspace = true }
 futures = { workspace = true }
 rand = { workspace = true }
-qudag-crypto = { path = "../../core/crypto" }
 libp2p = { version = "0.57", features = ["tokio", "tcp", "noise", "yamux", "kad", "identify", "ping", "dns", "macros"] }
 
 [[test]]

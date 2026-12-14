@@ -1238,21 +1238,15 @@ impl P2PNode {
         // startup with an error unless bootstrap_fail_open (dev-only) is set.
         let fetched = crate::bootstrap::fetch_bootstrap_peers(
             &self.config.bootstrap_servers,
-            &self.config.bootstrap_server_keys,
             self.config.timeout,
             self.config.bootstrap_fail_open,
             3,
         )
         .await?;
 
-        let mut bootstrap_addrs = self.config.bootstrap_peers.clone();
-        for addr in fetched {
-            bootstrap_addrs.push(addr.to_string());
-        }
-
-        // Add every bootstrap and --peer multiaddr to Kademlia AND explicitly
-        // dial it. A missing /p2p/<PeerId> is a hard startup error.
-        for peer_addr_str in &bootstrap_addrs {
+        // Explicit --peer addrs keep the hard-error contract: a missing
+        // /p2p/<PeerId> or a failed dial aborts startup.
+        for peer_addr_str in &self.config.bootstrap_peers {
             let peer_addr: Multiaddr = peer_addr_str.parse()?;
 
             let peer_id = extract_peer_id(&peer_addr).ok_or_else(|| {
@@ -1270,6 +1264,36 @@ impl P2PNode {
             self.swarm.dial(peer_addr).map_err(|e| {
                 format!("Failed to dial bootstrap peer '{}': {}", peer_addr_str, e)
             })?;
+        }
+
+        // Peers fetched FROM a bootstrap server are best-effort: warn+skip
+        // instead of aborting startup.
+        for addr in fetched {
+            let peer_addr_str = addr.to_string();
+            let peer_addr: Multiaddr = match peer_addr_str.parse() {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    warn!("Skipping unparseable bootstrap peer '{}': {}", peer_addr_str, e);
+                    continue;
+                }
+            };
+
+            let Some(peer_id) = extract_peer_id(&peer_addr) else {
+                warn!(
+                    "Skipping bootstrap peer '{}' (missing /p2p/<PeerId>)",
+                    peer_addr_str
+                );
+                continue;
+            };
+
+            self.swarm
+                .behaviour_mut()
+                .kademlia
+                .add_address(&peer_id, peer_addr.clone());
+
+            if let Err(e) = self.swarm.dial(peer_addr) {
+                warn!("Failed to dial bootstrap peer '{}': {}", peer_addr_str, e);
+            }
         }
 
         // Bootstrap Kademlia

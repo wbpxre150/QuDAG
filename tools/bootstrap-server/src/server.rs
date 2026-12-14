@@ -1,8 +1,8 @@
 //! HTTP server for the bootstrap service.
 //!
-//! Exposes `GET /bootstrap?count=N` and `GET /health` returning JSON responses.
-//! Responses are signed with the server's ML-DSA keypair (see `signing.rs`).
-//! Per the fail-closed posture, every error response is a JSON body.
+//! Exposes `GET /`, `GET /bootstrap?count=N` and `GET /health` returning JSON
+//! responses. Responses are unsigned; per the fail-closed posture, every error
+//! response is a JSON body.
 
 use axum::{
     extract::{RawQuery, State},
@@ -16,8 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::health_registry::HealthRegistry;
-use crate::signing::{sign_canonical_fields, CanonicalBootstrapFields};
-use qudag_crypto::ml_dsa::MlDsaKeyPair;
 
 /// Default number of peers to advertise when `count` is omitted.
 pub const DEFAULT_COUNT: usize = 3;
@@ -29,43 +27,31 @@ pub struct AppState {
     pub health_registry: Arc<tokio::sync::RwLock<HealthRegistry>>,
     /// Server's own peer ID
     pub server_peer_id: PeerId,
-    /// Server's own listen addresses (always advertised)
-    pub server_multiaddrs: Vec<Multiaddr>,
-    /// ML-DSA signing keypair
-    pub signing_keypair: Arc<MlDsaKeyPair>,
+    /// The server's own advertised multiaddr, once known (filled by the DHT
+    /// participant wiring; `None` until then)
+    pub own_advertised_addr: Arc<tokio::sync::RwLock<Option<Multiaddr>>>,
     /// TTL (seconds) advertised in /bootstrap responses
     pub ttl_seconds: u64,
 }
 
-/// Build the axum router. No CORS layer — the service is internal/pinned.
+/// Build the axum router. No CORS layer — the service is internal.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/", get(bootstrap_handler))
         .route("/bootstrap", get(bootstrap_handler))
         .route("/health", get(health_handler))
         .with_state(state)
 }
 
-/// Response type for /bootstrap endpoint.
+/// Response type for the /bootstrap (and /) endpoints — unsigned.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BootstrapResponse {
     /// Peers the client may connect to (with /p2p/ suffix)
-    pub bootstrap_peers: Vec<String>,
-    /// The bootstrap server's own multiaddrs (always included; cold-start fix)
-    pub server_multiaddrs: Vec<String>,
-    /// Number of peers available for bootstrap
-    pub peer_count_available: usize,
-    /// Server's peer ID
-    pub server_peer_id: String,
-    /// Unix timestamp (seconds)
-    pub timestamp: u64,
-    /// TTL (seconds) for caching
+    pub peers: Vec<String>,
+    /// Number of peers actually returned
+    pub count: usize,
+    /// TTL (seconds) for caching (advisory)
     pub ttl_seconds: u64,
-    /// Bootstrap mode active (server below threshold)
-    pub bootstrap_mode: bool,
-    /// Hex-encoded ML-DSA public key of the signer
-    pub signing_public_key: String,
-    /// Hex-encoded ML-DSA signature over the canonical fields
-    pub signature: String,
 }
 
 /// Response type for /health endpoint.
@@ -73,14 +59,10 @@ pub struct BootstrapResponse {
 pub struct HealthResponse {
     /// "healthy" | "degraded" | "unhealthy" | "bootstrapping" | "waiting_for_peers"
     pub status: String,
-    /// Total peers tracked
+    /// Total peers discovered
     pub peer_count: usize,
     /// Connected peers
     pub connected_peers: usize,
-    /// Healthy peers (score >= 2)
-    pub healthy_peers: usize,
-    /// Bootstrap mode active
-    pub bootstrap_mode: bool,
 }
 
 /// JSON error body emitted on failures.
@@ -90,13 +72,6 @@ pub struct ErrorResponse {
     pub error: String,
     /// Human-readable message
     pub message: String,
-}
-
-fn current_timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 /// Parse the `count` query parameter (default `DEFAULT_COUNT`).
@@ -124,81 +99,56 @@ fn parse_count(raw: Option<&str>) -> Result<usize, (StatusCode, Json<ErrorRespon
         })
 }
 
-/// GET /bootstrap
+/// True if the multiaddr contains an unspecified address (0.0.0.0 / ::).
+fn is_unspecified(addr: &Multiaddr) -> bool {
+    addr.iter().any(|proto| match proto {
+        libp2p::multiaddr::Protocol::Ip4(ip) => ip.is_unspecified(),
+        libp2p::multiaddr::Protocol::Ip6(ip) => ip.is_unspecified(),
+        _ => false,
+    })
+}
+
+/// GET / and GET /bootstrap
 ///
-/// Returns healthy peers plus the server's own multiaddrs (always, so the
-/// server is always a rendezvous point in cold start). The response is signed
-/// over the bincode+BLAKE3 canonical fields.
+/// Returns a sample of healthy connected peers plus the server's own
+/// advertised address (when known), deduped by string and never containing an
+/// unspecified address. The response is unsigned.
 async fn bootstrap_handler(
     State(state): State<Arc<AppState>>,
     raw_query: RawQuery,
 ) -> Result<Json<BootstrapResponse>, (StatusCode, Json<ErrorResponse>)> {
     let count = parse_count(raw_query.0.as_deref())?;
 
-    let registry = state.health_registry.read().await;
+    let mut peers: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    let bootstrap_mode = registry.is_bootstrap_mode();
-    let stats = registry.get_stats();
+    {
+        let registry = state.health_registry.read().await;
+        for addr in registry.get_random_healthy_peers(count) {
+            if is_unspecified(&addr) {
+                continue;
+            }
+            let s = addr.to_string();
+            if seen.insert(s.clone()) {
+                peers.push(s);
+            }
+        }
+    }
 
-    // Peers to advertise (health score >= 2, or all connected in bootstrap mode)
-    let peers = registry.get_random_healthy_peers(count);
-    let bootstrap_peers: Vec<String> = peers
-        .iter()
-        .map(|addr| addr.to_string())
-        .collect();
-
-    // Always include the server's own multiaddrs (cold-start fix)
-    let server_multiaddrs: Vec<String> = state
-        .server_multiaddrs
-        .iter()
-        .map(|addr| {
-            let mut full_addr = addr.clone();
-            full_addr.push(libp2p::multiaddr::Protocol::P2p(state.server_peer_id));
-            full_addr.to_string()
-        })
-        .collect();
-
-    // Available = connected in bootstrap mode, healthy otherwise
-    let peer_count_available = if bootstrap_mode {
-        stats.connected_peers
-    } else {
-        stats.healthy_peers
-    };
-
-    let timestamp = current_timestamp();
-
-    let canonical = CanonicalBootstrapFields {
-        bootstrap_peers: bootstrap_peers.clone(),
-        server_multiaddrs: server_multiaddrs.clone(),
-        peer_count_available,
-        server_peer_id: state.server_peer_id.to_string(),
-        timestamp,
-        ttl_seconds: state.ttl_seconds,
-        bootstrap_mode,
-    };
-
-    drop(registry);
-
-    let signature = sign_canonical_fields(&state.signing_keypair, &canonical).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "signing_failed".to_string(),
-                message: format!("Failed to sign bootstrap response: {}", e),
-            }),
-        )
-    })?;
+    // The server's own advertised address (when known) is appended.
+    if let Some(own) = state.own_advertised_addr.read().await.clone() {
+        if !is_unspecified(&own) {
+            let s = own.to_string();
+            if seen.insert(s.clone()) {
+                peers.push(s);
+            }
+        }
+    }
 
     let response = BootstrapResponse {
-        bootstrap_peers,
-        server_multiaddrs,
-        peer_count_available,
-        server_peer_id: canonical.server_peer_id.clone(),
-        timestamp,
+        count: peers.len(),
+        peers,
         ttl_seconds: state.ttl_seconds,
-        bootstrap_mode,
-        signing_public_key: hex::encode(state.signing_keypair.public_key()),
-        signature: hex::encode(signature),
     };
 
     Ok(Json(response))
@@ -211,6 +161,7 @@ async fn health_handler(
 ) -> Result<Json<HealthResponse>, (StatusCode, Json<ErrorResponse>)> {
     let registry = state.health_registry.read().await;
     let stats = registry.get_stats();
+    let peer_count = registry.peer_count();
 
     let status = if stats.bootstrap_mode {
         if stats.connected_peers > 0 {
@@ -228,9 +179,7 @@ async fn health_handler(
 
     Ok(Json(HealthResponse {
         status: status.to_string(),
-        peer_count: stats.total_peers,
+        peer_count,
         connected_peers: stats.connected_peers,
-        healthy_peers: stats.healthy_peers,
-        bootstrap_mode: stats.bootstrap_mode,
     }))
 }
