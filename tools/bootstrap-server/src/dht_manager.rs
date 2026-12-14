@@ -11,9 +11,9 @@ use libp2p::{
     swarm::{NetworkBehaviour, SwarmEvent},
     Swarm, SwarmBuilder, Multiaddr, PeerId,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, RwLock};
 
 use crate::health_registry::HealthRegistry;
@@ -26,6 +26,11 @@ const DHT_WALK_INTERVAL: Duration = Duration::from_secs(60);
 /// `PendingRoutablePeer` events, so one busy DHT window cannot spawn an
 /// unbounded dial storm.
 const MAX_DISCOVERY_DIALS: usize = 8;
+
+/// In-flight discovery-dial slots expire after this long, so a failed dial
+/// (or a discovered peer that never connects) cannot consume a dial slot
+/// for the process lifetime.
+const DIAL_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Build the server's own advertised multiaddr from `--advertise-host`.
 ///
@@ -68,6 +73,59 @@ pub fn build_advertise_multiaddr(
     addr.push(Protocol::P2p(peer_id));
 
     Ok(addr)
+}
+
+/// Prune in-flight discovery-dial slots older than `timeout`.
+///
+/// Pure function: returns only the slots whose attempt is still within the
+/// timeout, leaving the input map untouched. Unit-testable without a swarm.
+pub fn prune_expired_dial_slots(
+    in_flight: &HashMap<PeerId, Instant>,
+    now: Instant,
+    timeout: Duration,
+) -> HashMap<PeerId, Instant> {
+    in_flight
+        .iter()
+        .filter(|(_, started)| now.saturating_duration_since(**started) < timeout)
+        .map(|(&peer, &started)| (peer, started))
+        .collect()
+}
+
+/// Normalize the server's own observed address (as seen by a remote) before
+/// it is advertised.
+///
+/// The observed address carries the remote's ephemeral source-port view of
+/// us, so the TCP component is rewritten to `p2p_port` and
+/// `/p2p/<server_peer_id>` is appended (or replaced) as needed. Empty
+/// multiaddrs and unspecified addresses (0.0.0.0 / ::) are rejected with
+/// `None` so the advertised-address slot is left untouched.
+pub fn normalize_observed_addr(
+    obs: Multiaddr,
+    p2p_port: u16,
+    server_peer_id: PeerId,
+) -> Option<Multiaddr> {
+    use libp2p::multiaddr::Protocol;
+
+    if obs.is_empty() || addr_is_unspecified(&obs) {
+        return None;
+    }
+
+    let mut out = Multiaddr::empty();
+    let mut has_p2p = false;
+    for proto in obs.iter() {
+        match proto {
+            Protocol::Tcp(_) => out.push(Protocol::Tcp(p2p_port)),
+            Protocol::P2p(_) => {
+                out.push(Protocol::P2p(server_peer_id));
+                has_p2p = true;
+            }
+            other => out.push(other),
+        }
+    }
+    if !has_p2p {
+        out.push(Protocol::P2p(server_peer_id));
+    }
+    Some(out)
 }
 
 /// Commands accepted by the DHT manager from the keep-alive task.
@@ -162,8 +220,9 @@ pub async fn run_swarm(
     // interval in.
     walk_interval.tick().await;
 
-    // Peers we issued a discovery dial for but have not seen connect yet.
-    let mut in_flight_dials: HashSet<PeerId> = HashSet::new();
+    // Peers we issued a discovery dial for but have not seen connect yet,
+    // mapped to the attempt time so stale slots can expire.
+    let mut in_flight_dials: HashMap<PeerId, Instant> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -198,7 +257,7 @@ async fn handle_swarm_event(
     health_registry: &Arc<RwLock<HealthRegistry>>,
     own_advertised_addr: &Arc<RwLock<Option<Multiaddr>>>,
     advertise_fixed: bool,
-    in_flight_dials: &mut HashSet<PeerId>,
+    in_flight_dials: &mut HashMap<PeerId, Instant>,
 ) {
     match event {
         SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
@@ -241,7 +300,7 @@ async fn handle_behaviour_event(
     health_registry: &Arc<RwLock<HealthRegistry>>,
     own_advertised_addr: &Arc<RwLock<Option<Multiaddr>>>,
     advertise_fixed: bool,
-    in_flight_dials: &mut HashSet<PeerId>,
+    in_flight_dials: &mut HashMap<PeerId, Instant>,
 ) {
     match event {
         BootstrapBehaviourEvent::Kademlia(kad_event) => {
@@ -256,41 +315,56 @@ async fn handle_behaviour_event(
                 | kad::Event::PendingRoutablePeer { peer, address } => {
                     tracing::debug!("DHT discovered peer {} at {}", peer, address);
 
-                    // Ingest the discovered address into the registry.
+                    // The dialable copy: kad addresses may lack the /p2p
+                    // suffix, and dialing an address without /p2p makes
+                    // libp2p report OutgoingConnectionError with
+                    // peer_id: None, which the slot-removal path cannot
+                    // match.
+                    let mut dial_addr = address.clone();
+                    if !dial_addr
+                        .iter()
+                        .any(|proto| matches!(proto, libp2p::multiaddr::Protocol::P2p(_)))
+                    {
+                        dial_addr.push(libp2p::multiaddr::Protocol::P2p(peer));
+                    }
+
+                    // Ingest the discovered address. Discovery is not
+                    // connectivity: an unknown peer is recorded as not
+                    // connected (sampling never advertises it and decay can
+                    // reclaim it); a known peer only gets its address
+                    // refreshed.
                     let connected = {
                         let mut registry = health_registry.write().await;
-                        let known = registry.has_peer(peer);
-                        let connected = registry.is_connected(peer);
-                        let mut addr = address.clone();
-                        if !addr
-                            .iter()
-                            .any(|proto| matches!(proto, libp2p::multiaddr::Protocol::P2p(_)))
-                        {
-                            addr.push(libp2p::multiaddr::Protocol::P2p(peer));
-                        }
-                        if known {
-                            registry.update_peer_address(peer, addr);
+                        if registry.has_peer(peer) {
+                            registry.update_peer_address(peer, dial_addr.clone());
                         } else {
-                            registry.add_peer(peer, addr);
+                            registry.record_discovered_peer(peer, dial_addr.clone());
                         }
-                        connected
+                        registry.is_connected(peer)
                     };
 
                     // Dial discovered peers that are not connected yet, under
                     // a small in-flight cap so a busy DHT window cannot spawn
-                    // an unbounded dial storm.
-                    if !connected
-                        && !in_flight_dials.contains(&peer)
-                        && in_flight_dials.len() < MAX_DISCOVERY_DIALS
-                    {
-                        in_flight_dials.insert(peer);
-                        if let Err(e) = swarm.dial(address) {
-                            in_flight_dials.remove(&peer);
-                            tracing::warn!(
-                                "Failed to initiate dial to discovered peer {}: {:?}",
-                                peer,
-                                e
-                            );
+                    // an unbounded dial storm. Slots carry the attempt time
+                    // and expire after DIAL_IN_FLIGHT_TIMEOUT so failed dials
+                    // cannot permanently consume slots.
+                    if !connected {
+                        let now = Instant::now();
+                        let kept =
+                            prune_expired_dial_slots(in_flight_dials, now, DIAL_IN_FLIGHT_TIMEOUT);
+                        *in_flight_dials = kept;
+                        if !in_flight_dials.contains_key(&peer)
+                            && in_flight_dials.len() < MAX_DISCOVERY_DIALS
+                        {
+                            in_flight_dials.insert(peer, now);
+                            if let Err(e) = swarm.dial(dial_addr) {
+                                in_flight_dials.remove(&peer);
+                                tracing::warn!(
+                                    "Failed to initiate dial to discovered peer {}: {:?}",
+                                    peer,
+                                    e
+                                );
+                            }
                         }
                     }
                 }
@@ -321,14 +395,32 @@ async fn handle_behaviour_event(
 
                 // `info.observed_addr` is OUR address as seen by the remote
                 // (libp2p-identify stores a received `observed_addr` as an
-                // observed address of the local node). Learn it unless the
-                // operator fixed one via --advertise-host.
+                // observed address of the local node; an empty multiaddr
+                // means absent). It carries the remote's ephemeral source-
+                // port view of us, so normalize it (listen port + /p2p
+                // suffix) before advertising, unless the operator fixed one
+                // via --advertise-host.
                 if !advertise_fixed {
                     let observed = info.observed_addr.clone();
-                    if !addr_is_unspecified(&observed) {
-                        let mut own = own_advertised_addr.write().await;
-                        *own = Some(observed.clone());
-                        tracing::info!("Own observed address updated: {}", observed);
+                    let p2p_port = swarm.listeners().find_map(|addr| {
+                        addr.iter().find_map(|proto| match proto {
+                            libp2p::multiaddr::Protocol::Tcp(port) => Some(port),
+                            _ => None,
+                        })
+                    });
+                    if let Some(port) = p2p_port {
+                        match normalize_observed_addr(observed, port, *swarm.local_peer_id()) {
+                            Some(normalized) => {
+                                let mut own = own_advertised_addr.write().await;
+                                *own = Some(normalized.clone());
+                                tracing::info!("Own observed address updated: {}", normalized);
+                            }
+                            None => {
+                                tracing::debug!(
+                                    "Ignoring unusable observed address (empty or unspecified)"
+                                );
+                            }
+                        }
                     }
                 }
             }

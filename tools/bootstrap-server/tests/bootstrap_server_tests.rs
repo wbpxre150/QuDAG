@@ -5,6 +5,7 @@
 //! JSON error bodies.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use qudag_bootstrap_server::health_registry::HealthRegistry;
 use qudag_bootstrap_server::server::{router, AppState};
@@ -84,7 +85,7 @@ async fn test_empty_directory_returns_200_with_empty_peers() {
 async fn test_count_parameter_honoured_and_invalid_count_rejected() {
     let (url, registry) = spawn_server(300).await;
 
-    // Seed 3 connected peers (bootstrap mode returns all connected, capped)
+    // Seed 3 connected peers (sampling is a random draw over connected peers)
     {
         let mut reg = registry.write().await;
         for i in 0..3 {
@@ -281,4 +282,212 @@ async fn test_own_advertised_addr_appears_once_and_dedups() {
         "own advertised address must appear exactly once, peers = {:?}",
         peers
     );
+}
+
+#[test]
+fn test_discovered_peer_not_advertised_until_connected() {
+    let mut registry = HealthRegistry::with_threshold(10);
+    let self_id = libp2p::PeerId::random();
+    let peer_id = libp2p::PeerId::random();
+    let addr: libp2p::Multiaddr = "/ip4/127.0.0.1/tcp/19100".parse().unwrap();
+
+    // Discovery is not connectivity: a discovered-only peer is never
+    // sampled and never counted as connected.
+    registry.record_discovered_peer(peer_id, addr.clone());
+    assert!(
+        registry
+            .get_random_healthy_peers(10, self_id)
+            .is_empty(),
+        "a discovered-only peer must not be advertised"
+    );
+    assert_eq!(registry.get_stats().connected_peers, 0);
+    assert_eq!(registry.peer_count(), 1);
+
+    // A discovered-only peer that never connects is reclaimed by decay.
+    std::thread::sleep(Duration::from_millis(1100));
+    registry.decay(0);
+    assert_eq!(
+        registry.peer_count(),
+        0,
+        "decay must reclaim never-connected peers"
+    );
+
+    // Once the peer actually connects, it is advertised.
+    registry.record_discovered_peer(peer_id, addr.clone());
+    registry.add_peer(peer_id, addr);
+    assert!(registry.is_connected(peer_id));
+    assert_eq!(registry.get_random_healthy_peers(10, self_id).len(), 1);
+
+    // Re-discovering a connected peer keeps its connected state.
+    registry.record_discovered_peer(peer_id, "/ip4/127.0.0.1/tcp/19101".parse().unwrap());
+    assert!(registry.is_connected(peer_id));
+    assert_eq!(registry.get_random_healthy_peers(10, self_id).len(), 1);
+}
+
+#[test]
+fn test_discovery_dial_set_expires_stale_entries() {
+    let timeout = Duration::from_secs(60);
+    let now = std::time::Instant::now();
+    let fresh_peer = libp2p::PeerId::random();
+    let stale_peer = libp2p::PeerId::random();
+
+    let mut dials: std::collections::HashMap<libp2p::PeerId, std::time::Instant> =
+        std::collections::HashMap::new();
+    dials.insert(fresh_peer, now);
+    dials.insert(
+        stale_peer,
+        now.checked_sub(Duration::from_secs(61))
+            .expect("monotonic clock should be at least 61s old"),
+    );
+
+    let kept =
+        qudag_bootstrap_server::dht_manager::prune_expired_dial_slots(&dials, now, timeout);
+    assert!(
+        kept.contains_key(&fresh_peer),
+        "a fresh slot must survive pruning"
+    );
+    assert!(
+        !kept.contains_key(&stale_peer),
+        "an expired slot must be pruned"
+    );
+    assert_eq!(kept.len(), 1);
+    // Pure: the input map is untouched.
+    assert_eq!(dials.len(), 2);
+}
+
+#[test]
+fn test_observed_addr_normalized_to_p2p_port_with_p2p_suffix() {
+    let server_id = libp2p::PeerId::random();
+    let p2p_port = 14001u16;
+
+    // The ephemeral source port is rewritten to the listen port and the
+    // /p2p suffix is appended.
+    let observed: libp2p::Multiaddr = "/ip4/203.0.113.7/tcp/54321".parse().unwrap();
+    let expected: libp2p::Multiaddr =
+        format!("/ip4/203.0.113.7/tcp/{}/p2p/{}", p2p_port, server_id)
+            .parse()
+            .unwrap();
+    assert_eq!(
+        qudag_bootstrap_server::dht_manager::normalize_observed_addr(
+            observed,
+            p2p_port,
+            server_id
+        )
+        .as_ref(),
+        Some(&expected)
+    );
+
+    // An existing /p2p component is replaced with the server's own peer id.
+    let with_p2p: libp2p::Multiaddr = format!(
+        "/ip4/203.0.113.7/tcp/54321/p2p/{}",
+        libp2p::PeerId::random()
+    )
+    .parse()
+    .unwrap();
+    assert_eq!(
+        qudag_bootstrap_server::dht_manager::normalize_observed_addr(
+            with_p2p,
+            p2p_port,
+            server_id
+        )
+        .as_ref(),
+        Some(&expected)
+    );
+
+    // An empty observed address is rejected (the slot stays untouched).
+    assert!(
+        qudag_bootstrap_server::dht_manager::normalize_observed_addr(
+            libp2p::Multiaddr::empty(),
+            p2p_port,
+            server_id
+        )
+        .is_none()
+    );
+
+    // Unspecified addresses are rejected.
+    let unspecified: libp2p::Multiaddr = "/ip4/0.0.0.0/tcp/54321".parse().unwrap();
+    assert!(
+        qudag_bootstrap_server::dht_manager::normalize_observed_addr(
+            unspecified,
+            p2p_port,
+            server_id
+        )
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn test_unspecified_address_filtered_from_response() {
+    // Belt-and-braces: neither the own advertised address nor a registry
+    // entry may contribute an unspecified address to a response.
+    let bad_own: libp2p::Multiaddr = "/ip4/0.0.0.0/tcp/14001".parse().unwrap();
+    let (url, registry, _server_peer_id) = spawn_server_with_own_addr(300, Some(bad_own)).await;
+
+    {
+        let mut reg = registry.write().await;
+        let bad_peer: libp2p::Multiaddr = "/ip4/0.0.0.0/tcp/19999".parse().unwrap();
+        reg.add_peer(libp2p::PeerId::random(), bad_peer);
+        let good_peer: libp2p::Multiaddr = "/ip4/127.0.0.1/tcp/19998".parse().unwrap();
+        reg.add_peer(libp2p::PeerId::random(), good_peer);
+    }
+
+    let body: serde_json::Value = reqwest::get(format!("{}/bootstrap?count=10", url))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let peers = body["peers"].as_array().unwrap();
+    assert!(
+        peers.iter().all(|p| !p.as_str().unwrap().contains("0.0.0.0")),
+        "no unspecified address may be served, peers = {:?}",
+        peers
+    );
+    assert!(
+        peers
+            .iter()
+            .any(|p| p.as_str().unwrap().contains("/ip4/127.0.0.1/tcp/19998")),
+        "the well-formed peer must still be served, peers = {:?}",
+        peers
+    );
+}
+
+#[test]
+fn test_own_peer_id_excluded_from_sample() {
+    let mut registry = HealthRegistry::with_threshold(10);
+    let self_id = libp2p::PeerId::random();
+    let other_id = libp2p::PeerId::random();
+
+    registry.add_peer(self_id, "/ip4/127.0.0.1/tcp/14001".parse().unwrap());
+    registry.add_peer(other_id, "/ip4/127.0.0.1/tcp/14002".parse().unwrap());
+
+    for _ in 0..10 {
+        let sample = registry.get_random_healthy_peers(10, self_id);
+        assert_eq!(sample.len(), 1, "only the other peer may be sampled");
+        assert!(
+            !sample[0].to_string().contains(&self_id.to_string()),
+            "the server's own peer id must never be served, got {}",
+            sample[0]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_count_zero_returns_empty() {
+    let (url, registry, _server_peer_id) = spawn_server_with_own_addr(300, None).await;
+    {
+        let mut reg = registry.write().await;
+        reg.add_peer(
+            libp2p::PeerId::random(),
+            "/ip4/127.0.0.1/tcp/19997".parse().unwrap(),
+        );
+    }
+
+    let response = reqwest::get(format!("{}/bootstrap?count=0", url))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["peers"], serde_json::json!([]));
+    assert_eq!(body["count"], 0);
 }

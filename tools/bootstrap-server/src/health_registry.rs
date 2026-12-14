@@ -175,6 +175,47 @@ impl HealthRegistry {
         }
     }
 
+    /// Record a peer discovered via the DHT (discovery is not connectivity).
+    ///
+    /// Unknown peers are inserted with `is_connected: false` and zero active
+    /// connections, so `get_random_healthy_peers` never advertises them and
+    /// `decay` can reclaim peers that never connect. If the peer is already
+    /// known (a truly connected peer was already ingested via
+    /// `ConnectionEstablished`), its connection state is kept and only the
+    /// address and freshness timestamps are refreshed.
+    pub fn record_discovered_peer(&mut self, peer_id: PeerId, multiaddr: Multiaddr) {
+        let now = Self::current_timestamp();
+
+        if let Some(metadata) = self.peers.get_mut(&peer_id) {
+            metadata.multiaddr = multiaddr;
+            metadata.last_seen = now;
+            metadata.last_activity = now;
+            tracing::debug!("Refreshed discovered peer: {}", peer_id);
+        } else {
+            let metadata = PeerMetadata {
+                peer_id,
+                multiaddr,
+                first_seen: now,
+                last_seen: now,
+                last_connection_time: 0,
+                connection_count: 0,
+                disconnection_count: 0,
+                health_score: 0,
+                is_connected: false,
+                active_connections: 0,
+                last_ping_success: None,
+                last_ping_failure: None,
+                ping_success_count: 0,
+                ping_failure_count: 0,
+                last_activity: now,
+            };
+
+            tracing::info!("Discovered peer (not yet connected): {}", peer_id);
+
+            self.peers.insert(peer_id, metadata);
+        }
+    }
+
     /// Mark a peer as disconnected (one connection closed)
     pub fn mark_disconnected(&mut self, peer_id: PeerId) {
         if let Some(metadata) = self.peers.get_mut(&peer_id) {
