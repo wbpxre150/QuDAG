@@ -10,3 +10,5 @@ pub mod key_store;
 pub mod dht_manager;
 pub mod connection_keeper;
 pub mod server;
+
+pub use config::parse_seed;

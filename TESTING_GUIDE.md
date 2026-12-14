@@ -502,6 +502,9 @@ curl -s http://127.0.0.1:8080/ | python3 -m json.tool   # identical body at "/"
 
 - `GET /` and `GET /bootstrap` return the same body; `?count=N` is honoured
   (default 3, invalid → 400 `{"error":"invalid_count"}`).
+- `?count=N` bounds only the sampled peers — the server's own advertised address
+  is prepended, so `peers` can hold up to N+1 entries and `count` always equals
+  `peers.len()`.
 - `peers` is a **random** sample of connected peers, with the server's own advertised
   address (from `--advertise-host`) prepended when set.
 - An empty directory is HTTP 200, not an error:

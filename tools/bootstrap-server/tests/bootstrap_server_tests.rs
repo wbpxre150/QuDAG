@@ -242,6 +242,26 @@ fn test_advertise_host_helper() {
     );
 }
 
+#[test]
+fn test_parse_seed_valid_and_missing_p2p() {
+    let peer_id = libp2p::PeerId::random();
+
+    // A well-formed seed parses into its PeerId and multiaddr.
+    let raw = format!("/ip4/127.0.0.1/tcp/18230/p2p/{}", peer_id);
+    let (parsed_id, parsed_addr) = qudag_bootstrap_server::parse_seed(&raw).unwrap();
+    assert_eq!(parsed_id, peer_id);
+    let expected: libp2p::Multiaddr = raw.parse().unwrap();
+    assert_eq!(parsed_addr, expected);
+
+    // A seed missing /p2p/<PeerId> errors with the expected-format message.
+    let err = qudag_bootstrap_server::parse_seed("/ip4/127.0.0.1/tcp/18230").unwrap_err();
+    assert!(
+        err.contains("expected /ip4/<ip>/tcp/<port>/p2p/<peer-id>"),
+        "error must name the expected format, got: {}",
+        err
+    );
+}
+
 #[tokio::test]
 async fn test_own_advertised_addr_appears_once_and_dedups() {
     // A distinct peer id whose registry entry renders to the exact same

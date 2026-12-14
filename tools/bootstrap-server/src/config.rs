@@ -1,6 +1,7 @@
 //! CLI arguments and runtime configuration for the bootstrap server.
 
 use clap::Parser;
+use libp2p::{multiaddr::Protocol, Multiaddr, PeerId};
 use std::path::PathBuf;
 
 /// Fixed HTTP listen address. The readiness log line and `/bootstrap` clients
@@ -49,6 +50,32 @@ pub struct Args {
     /// http://host:port/bootstrap (repeatable, best-effort)
     #[arg(long)]
     pub bootstrap_url: Vec<String>,
+}
+
+/// Parse a seed multiaddr, requiring a `/p2p/<PeerId>` component.
+///
+/// Operator-supplied `--peer` values treat a parse failure as a hard startup
+/// error; `--bootstrap-url` upstream entries are warn+skipped by the binary.
+pub fn parse_seed(raw: &str) -> Result<(PeerId, Multiaddr), String> {
+    let addr: Multiaddr = raw.parse().map_err(|_| {
+        format!(
+            "seed '{}' is not a valid multiaddr; expected /ip4/<ip>/tcp/<port>/p2p/<peer-id>",
+            raw
+        )
+    })?;
+    let peer_id = addr
+        .iter()
+        .find_map(|proto| match proto {
+            Protocol::P2p(pid) => Some(pid),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            format!(
+                "seed '{}' has no /p2p/<peer-id> component; expected /ip4/<ip>/tcp/<port>/p2p/<peer-id>",
+                raw
+            )
+        })?;
+    Ok((peer_id, addr))
 }
 
 /// Runtime configuration for the bootstrap server.

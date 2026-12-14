@@ -4,7 +4,7 @@
 //! registry, connection keeper, and axum HTTP server together.
 
 use clap::Parser;
-use libp2p::{multiaddr::Protocol, Multiaddr, PeerId};
+use libp2p::{Multiaddr, PeerId};
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +16,7 @@ use qudag_bootstrap_server::dht_manager::{
 };
 use qudag_bootstrap_server::health_registry::HealthRegistry;
 use qudag_bootstrap_server::key_store::load_or_create_p2p_keypair;
+use qudag_bootstrap_server::parse_seed;
 use qudag_bootstrap_server::server::{router, AppState};
 
 /// Minimal shape of an upstream bootstrap response for `--bootstrap-url`
@@ -24,29 +25,6 @@ use qudag_bootstrap_server::server::{router, AppState};
 #[derive(Deserialize)]
 struct UpstreamBootstrapResponse {
     peers: Vec<String>,
-}
-
-/// Parse a seed multiaddr, requiring a `/p2p/<PeerId>` component.
-fn parse_seed(raw: &str) -> Result<(PeerId, Multiaddr), String> {
-    let addr: Multiaddr = raw.parse().map_err(|_| {
-        format!(
-            "seed '{}' is not a valid multiaddr; expected /ip4/<ip>/tcp/<port>/p2p/<peer-id>",
-            raw
-        )
-    })?;
-    let peer_id = addr
-        .iter()
-        .find_map(|proto| match proto {
-            Protocol::P2p(pid) => Some(pid),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            format!(
-                "seed '{}' has no /p2p/<peer-id> component; expected /ip4/<ip>/tcp/<port>/p2p/<peer-id>",
-                raw
-            )
-        })?;
-    Ok((peer_id, addr))
 }
 
 #[tokio::main]
@@ -80,8 +58,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // The listen address is never advertised.
     let (mut swarm, _listen_multiaddr) = build_swarm(p2p_keypair, config.p2p_port)?;
 
-    // Seeds: repeatable --peer plus --bootstrap-url chaining (best-effort
-    // fetch; a malformed seed is a startup error).
+    // Seeds: repeatable --peer (a malformed operator seed is a startup
+    // error) plus --bootstrap-url chaining (best-effort: malformed upstream
+    // entries are warned and skipped, never fatal).
     let mut seeds: Vec<(PeerId, Multiaddr)> = Vec::new();
     for raw in &args.peer {
         seeds.push(parse_seed(raw)?);
@@ -94,7 +73,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(resp) => match resp.json::<UpstreamBootstrapResponse>().await {
                 Ok(body) => {
                     for peer in body.peers {
-                        seeds.push(parse_seed(&peer)?);
+                        // A malformed upstream entry must never abort boot:
+                        // warn+skip it and keep the well-formed ones.
+                        match parse_seed(&peer) {
+                            Ok(seed) => seeds.push(seed),
+                            Err(e) => tracing::warn!(
+                                "--bootstrap-url {}: skipping malformed peer entry: {}",
+                                url,
+                                e
+                            ),
+                        }
                     }
                 }
                 Err(e) => tracing::warn!("--bootstrap-url {}: bad response: {}", url, e),
