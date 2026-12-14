@@ -3,14 +3,14 @@
 //! Tracks connected peers with metadata, calculates health scores, and
 //! provides sampling of healthy peers for the `/bootstrap` endpoint.
 //!
-//! Simplifications versus the reference design:
-//! - Peer sampling is deterministic (sorted by BLAKE3 of the peer id) instead
-//!   of `rand::choose_multiple` — avoids a `rand` dependency in the registry
-//!   path (`rand` is still used for keygen/signing).
-//! - Health advertisement requires score >= 2 (stricter than the reference's
-//!   >= 1), per the fail-closed security posture.
+//! Peer sampling is a random `rand::choose_multiple` draw over the connected
+//! peers (the server's own peer id excluded defensively), so repeated
+//! `/bootstrap` calls hand out different orderings of the directory.
+//! `ADVERTISEMENT_MIN_SCORE` still gates the connection keeper and the
+//! `/health` healthy-peer count.
 
 use libp2p::{Multiaddr, PeerId};
+use rand::seq::SliceRandom;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -218,44 +218,38 @@ impl HealthRegistry {
         }
     }
 
-    /// Get up to `count` eligible peers for advertisement (score >= 2, connected)
+    /// Get up to `count` eligible peers for advertisement.
     ///
-    /// In bootstrap mode, returns ALL connected peers (ignores the health
-    /// score threshold — cold-start safety), still capped at `count`.
-    /// Normal mode: deterministic sample of the highest-scored eligible peers,
-    /// capped at `count`.
-    pub fn get_random_healthy_peers(&self, count: usize) -> Vec<Multiaddr> {
-        let mut eligible: Vec<&PeerMetadata> = if self.bootstrap_mode {
-            self.peers.values().filter(|p| p.is_connected).collect()
-        } else {
-            self.peers
-                .values()
-                .filter(|p| p.is_connected && p.health_score >= ADVERTISEMENT_MIN_SCORE)
-                .collect()
-        };
+    /// Eligibility is `is_connected` in both modes (no health-score gate
+    /// here); the server's own peer id is excluded defensively. The sample
+    /// is a random draw (`rand::choose_multiple`), capped at `count`.
+    pub fn get_random_healthy_peers(&self, count: usize, self_peer_id: PeerId) -> Vec<Multiaddr> {
+        let eligible: Vec<&PeerMetadata> = self
+            .peers
+            .values()
+            .filter(|p| p.is_connected && p.peer_id != self_peer_id)
+            .collect();
 
         if eligible.is_empty() {
             return Vec::new();
         }
 
-        // Deterministic sample: highest health score first, then by BLAKE3 of the peer id
-        eligible.sort_by(|a, b| {
-            b.health_score
-                .cmp(&a.health_score)
-                .then_with(|| {
-                    blake3::hash(&a.peer_id.to_bytes())
-                        .as_bytes()
-                        .cmp(blake3::hash(&b.peer_id.to_bytes()).as_bytes())
-                })
-        });
-
         let sample_count = count.min(eligible.len());
+        let mut rng = rand::thread_rng();
+
         eligible
-            .into_iter()
-            .take(sample_count)
+            .choose_multiple(&mut rng, sample_count)
+            .copied()
             .map(|p| {
                 let mut addr = p.multiaddr.clone();
-                addr.push(libp2p::multiaddr::Protocol::P2p(p.peer_id));
+                // Only push the /p2p suffix when missing: kad ingestion may
+                // have stored an address that already carries it.
+                if !addr
+                    .iter()
+                    .any(|proto| matches!(proto, libp2p::multiaddr::Protocol::P2p(_)))
+                {
+                    addr.push(libp2p::multiaddr::Protocol::P2p(p.peer_id));
+                }
                 addr
             })
             .collect()
@@ -287,6 +281,18 @@ impl HealthRegistry {
     /// Total number of known peers (connected or not)
     pub fn peer_count(&self) -> usize {
         self.peers.len()
+    }
+
+    /// Whether the peer is known to the registry at all.
+    pub fn has_peer(&self, peer_id: PeerId) -> bool {
+        self.peers.contains_key(&peer_id)
+    }
+
+    /// Whether the peer is currently connected (per the registry).
+    pub fn is_connected(&self, peer_id: PeerId) -> bool {
+        self.peers
+            .get(&peer_id)
+            .is_some_and(|metadata| metadata.is_connected)
     }
 
     /// Check if we have enough peers to exit bootstrap mode

@@ -22,7 +22,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
-blake3 = { workspace = true }
+reqwest = { version = "0.12", features = ["json"], default-features = false }
 zeroize = { workspace = true }
 futures = { workspace = true }
 rand = { workspace = true }
@@ -31,6 +31,3 @@ libp2p = { version = "0.57", features = ["tokio", "tcp", "noise", "yamux", "kad"
 [[test]]
 name = "bootstrap_server_tests"
 path = "tests/bootstrap_server_tests.rs"
-
-[dev-dependencies]
-reqwest = { version = "0.12", features = ["json"], default-features = false }

@@ -34,6 +34,21 @@ pub struct Args {
     /// Number of connected peers required before leaving bootstrap mode
     #[arg(long, default_value = "10")]
     pub bootstrap_mode_threshold: usize,
+
+    /// Host/IP literal or DNS name advertised as this server's own address
+    /// (unspecified addresses 0.0.0.0/:: are rejected at startup)
+    #[arg(long)]
+    pub advertise_host: Option<String>,
+
+    /// Seed peer multiaddr, e.g. /ip4/127.0.0.1/tcp/18230/p2p/<peer-id>
+    /// (repeatable)
+    #[arg(long)]
+    pub peer: Vec<String>,
+
+    /// Upstream bootstrap HTTP URL to chain seeds from, e.g.
+    /// http://host:port/bootstrap (repeatable, best-effort)
+    #[arg(long)]
+    pub bootstrap_url: Vec<String>,
 }
 
 /// Runtime configuration for the bootstrap server.

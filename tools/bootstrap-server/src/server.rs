@@ -110,8 +110,8 @@ fn is_unspecified(addr: &Multiaddr) -> bool {
 
 /// GET / and GET /bootstrap
 ///
-/// Returns a sample of healthy connected peers plus the server's own
-/// advertised address (when known), deduped by string and never containing an
+/// Returns the server's own advertised address (when known, prepended) plus a
+/// random sample of connected peers, deduped by string and never containing an
 /// unspecified address. The response is unsigned.
 async fn bootstrap_handler(
     State(state): State<Arc<AppState>>,
@@ -122,23 +122,23 @@ async fn bootstrap_handler(
     let mut peers: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    {
-        let registry = state.health_registry.read().await;
-        for addr in registry.get_random_healthy_peers(count) {
-            if is_unspecified(&addr) {
-                continue;
-            }
-            let s = addr.to_string();
+    // The server's own advertised address (when known) is prepended.
+    if let Some(own) = state.own_advertised_addr.read().await.clone() {
+        if !is_unspecified(&own) {
+            let s = own.to_string();
             if seen.insert(s.clone()) {
                 peers.push(s);
             }
         }
     }
 
-    // The server's own advertised address (when known) is appended.
-    if let Some(own) = state.own_advertised_addr.read().await.clone() {
-        if !is_unspecified(&own) {
-            let s = own.to_string();
+    {
+        let registry = state.health_registry.read().await;
+        for addr in registry.get_random_healthy_peers(count, state.server_peer_id) {
+            if is_unspecified(&addr) {
+                continue;
+            }
+            let s = addr.to_string();
             if seen.insert(s.clone()) {
                 peers.push(s);
             }
